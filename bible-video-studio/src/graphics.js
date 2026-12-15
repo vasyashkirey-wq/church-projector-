@@ -80,7 +80,7 @@
   };
 
   /** Субтитр на прозорому тлі. vertical — для Shorts (текст по центру, крупно). */
-  G.subtitle = async function ({ W, H, text, vertical, style }) {
+  G.subtitle = async function ({ W, H, text, vertical, style, speaker }) {
     const [c, ctx] = canvas(W, H);
     const st = style || 'box';
     const maxW = W * (vertical ? 0.84 : 0.78);
@@ -88,7 +88,8 @@
     const { size, lines } = fit(ctx, text, `${vertical ? 800 : 600} {s}px ${SANS}`, base, Math.round(base * 0.6), maxW, vertical ? 4 : 2);
     const lh = size * 1.25;
     const blockH = lines.length * lh;
-    const cy = vertical ? H * 0.70 : H - H * 0.09 - blockH / 2;
+    // Shorts: вище за низ кадру, бо низ і правий бік закриває інтерфейс YouTube
+    const cy = vertical ? H * 0.62 : H - H * 0.09 - blockH / 2;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     if (st === 'box') {
@@ -102,7 +103,8 @@
       const y = cy - blockH / 2 + lh * (i + 0.5);
       ctx.lineJoin = 'round';
       if (st !== 'box') { ctx.lineWidth = size * 0.16; ctx.strokeStyle = 'rgba(0,0,0,0.85)'; ctx.strokeText(l, W / 2, y); }
-      ctx.fillStyle = vertical && st === 'bold' ? '#ffe9a8' : '#ffffff';
+      // Колір за мовцем: ведучий — золотий, Бог — кремовий, оповідач — білий
+      ctx.fillStyle = speaker === 'host' ? '#F2C14E' : speaker === 'god' ? '#FFF1D0' : (vertical && st === 'bold' ? '#ffe9a8' : '#ffffff');
       ctx.fillText(l, W / 2, y);
     });
     return c.toDataURL('image/png');
@@ -195,6 +197,20 @@
       ctx.fillText(reference, W / 2, H - H * 0.045);
     }
     return c.toDataURL('image/jpeg', 0.9);
+  };
+
+  /** Напис на екрані («На початку», «День · Ніч») — великий, мальований стиль, прозоре тло. */
+  G.caption = async function ({ W, H, text }) {
+    const [c, ctx] = canvas(W, H);
+    const vertical = H > W;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    const { size, lines } = fit(ctx, text, `700 {s}px ${SERIF}`, Math.round(Math.min(W, H) * (vertical ? 0.12 : 0.11)), 28, W * 0.86, 3);
+    const lh = size * 1.15;
+    const top = H * (vertical ? 0.30 : 0.36) - (lines.length * lh) / 2;
+    ctx.shadowColor = 'rgba(27,31,59,0.9)'; ctx.shadowBlur = size * 0.45;
+    ctx.fillStyle = '#FFF1D0';
+    lines.forEach((l, i) => ctx.fillText(l, W / 2, top + lh * (i + 0.5)));
+    return c.toDataURL('image/png');
   };
 
   /** Водяний знак каналу (прозорий PNG на весь кадр). */

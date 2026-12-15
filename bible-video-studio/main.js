@@ -12,6 +12,8 @@ const images = require('./lib/images');
 const render = require('./lib/render');
 const youtube = require('./lib/youtube');
 const { imageDataUrl } = require('./lib/dataurl');
+const speech = require('./lib/speech');
+const voice = require('./lib/voice');
 
 let win;
 let gfxWin;
@@ -88,6 +90,10 @@ function providers() {
 
 function projectDir(id) { return projects.pathOf(id); }
 
+function hostOf(p) {
+  return (settings.get('hosts') || []).find((x) => x.id === p.hostId) || null;
+}
+
 function insideProject(id, file) {
   return file && path.resolve(file).startsWith(path.resolve(projectDir(id)) + path.sep);
 }
@@ -146,6 +152,7 @@ async function stepScript(id, signal) {
     res = await script.generateWithClaude({
       apiKey: keys().anthropic, topic: p.topic || p.title, reference: p.reference, bibleText,
       audience: p.audience, format: p.format, length: p.length, language: settings.get('language'), extra: p.extra,
+      host: hostOf(p), commentary: p.commentary, commentaryName: p.commentaryName,
     });
   } else {
     res = script.generateFromBible({ topic: p.topic || p.title, reference: p.reference, verses: p.bibleText ? null : verses, bibleText, format: p.format });
@@ -155,7 +162,7 @@ async function stepScript(id, signal) {
   for (const s of p.scenes) { removeAsset(id, s.audio); removeAsset(id, s.image); }
   const q = projects.get(id);
   q.title = q.title || res.title;
-  q.scenes = res.scenes.map((s) => ({ id: newSceneId(), narration: s.narration, imagePrompt: s.imagePrompt, imageQuery: s.imageQuery, image: null, audio: null, audioText: null }));
+  q.scenes = res.scenes.map((s) => ({ ...s, id: newSceneId(), image: null, video: null, audio: null, audioText: null, segments: null }));
   q.youtube = { ...q.youtube, title: res.youtube.title, description: res.youtube.description, tags: res.youtube.tags };
   q.thumbnailText = res.thumbnailText;
   q.scriptBy = prov;
@@ -165,25 +172,44 @@ async function stepScript(id, signal) {
   return q;
 }
 
+/** Параметри синтезу для ролі: голос ведучого/Бога, якщо не задано, — як в оповідача. */
+function voiceOpts(prov, speaker) {
+  const k = keys();
+  const g = (base) => {
+    const suffix = speaker === 'host' ? 'Host' : speaker === 'god' ? 'God' : '';
+    return (suffix && settings.get(base + suffix)) || settings.get(base);
+  };
+  const o = { rate: settings.get('speechRate') };
+  if (prov === 'openai') Object.assign(o, { apiKey: k.openai, voice: g('openaiVoice'), instructions: g('ttsInstructions') });
+  else if (prov === 'elevenlabs') Object.assign(o, { apiKey: k.eleven, voiceId: g('elevenVoiceId') });
+  else if (prov === 'system') Object.assign(o, { voice: g('systemVoice') });
+  else if (prov === 'piper') Object.assign(o, { piperPath: settings.get('piperPath'), piperModel: g('piperModel') });
+  return o;
+}
+
 async function voiceScene(id, sceneId, signal) {
   const prov = providers().tts;
-  const s0 = projects.get(id).scenes.find((s) => s.id === sceneId);
+  const p0 = projects.get(id);
+  const s0 = p0.scenes.find((s) => s.id === sceneId);
   if (!s0) throw new Error('Сцену не знайдено.');
   const text = s0.narration.trim();
-  if (!text) throw new Error('Порожній текст сцени.');
-  const k = keys();
-  const file = await tts.synthesize(prov, text, path.join(projectDir(id), 'audio', `${sceneId}-${Date.now().toString(36)}`), {
-    apiKey: prov === 'openai' ? k.openai : k.eleven, voice: prov === 'system' ? settings.get('systemVoice') : settings.get('openaiVoice'),
-    instructions: settings.get('ttsInstructions'), voiceId: settings.get('elevenVoiceId'), rate: settings.get('speechRate'),
-    piperPath: settings.get('piperPath'), piperModel: settings.get('piperModel'),
+  const host = hostOf(p0);
+  const segments = speech.parseLines(text, { hostName: host && host.name });
+  if (!segments.length) throw new Error('Порожній текст сцени.');
+  const dir = path.join(projectDir(id), 'audio');
+  const out = path.join(dir, `${sceneId}-${Date.now().toString(36)}.wav`);
+  const res = await voice.voiceSegments({
+    segments, provider: prov, optsFor: (sp) => voiceOpts(prov, sp), cacheDir: path.join(dir, 'cache'), outFile: out,
+    godEcho: settings.get('godEcho') !== false, signal,
   });
-  if (signal && signal.aborted) { fs.rmSync(file, { force: true }); throw new Error('Скасовано'); }
+  if (signal && signal.aborted) { fs.rmSync(out, { force: true }); throw new Error('Скасовано'); }
   const p = projects.get(id);
   const s = p.scenes.find((x) => x.id === sceneId);
-  if (!s) { fs.rmSync(file, { force: true }); return p; }
+  if (!s) { fs.rmSync(out, { force: true }); return p; }
   removeAsset(id, s.audio);
-  s.audio = file;
+  s.audio = out;
   s.audioText = text;
+  s.segments = res.segments;
   s.voice = prov;
   projects.save(p);
   return p;
@@ -213,8 +239,16 @@ async function imageScene(id, sceneId, signal) {
   if (!s0) throw new Error('Сцену не знайдено.');
   const k = keys();
   const pick = (s0.imagePick || 0) + (s0.image ? 1 : 0);
-  const r = await images.generate(prov, s0, path.join(projectDir(id), 'images', `${sceneId}-${Date.now().toString(36)}`), {
-    apiKey: prov === 'openai' ? k.openai : k.pexels, portrait: p0.format === 'short', style: settings.get('imageStyle'), pick,
+  const host = hostOf(p0);
+  let prompt = (s0.imagePrompt || s0.frame || p0.title || '').trim();
+  let refs = [];
+  if (host && s0.hostInFrame) {
+    prompt += `\nThe guide character in this scene: ${host.traits}.`;
+    refs = (host.refs || []).filter((f) => fs.existsSync(f));
+  }
+  if (!prompt) throw new Error('Опишіть, що має бути на картинці (поле «Кадр» або «Опис картинки»).');
+  const r = await images.generate(prov, { ...s0, imagePrompt: prompt }, path.join(projectDir(id), 'images', `${sceneId}-${Date.now().toString(36)}`), {
+    apiKey: prov === 'openai' ? k.openai : k.pexels, portrait: p0.format === 'short', style: settings.get('imageStyle'), pick, refs,
   });
   if (signal && signal.aborted) { fs.rmSync(r.file, { force: true }); throw new Error('Скасовано'); }
   const p = projects.get(id);
@@ -232,7 +266,7 @@ async function imageScene(id, sceneId, signal) {
 async function stepImages(id, signal, onlyMissing = true) {
   if (providers().images === 'none') return projects.get(id);
   const p = projects.get(id);
-  const todo = p.scenes.filter((s) => !onlyMissing || !s.image || !fs.existsSync(s.image));
+  const todo = p.scenes.filter((s) => !onlyMissing || ((!s.image || !fs.existsSync(s.image)) && !(s.video && fs.existsSync(s.video))));
   if (!todo.length) return p;
   let done = 0;
   progress(id, 'images', 1, `Картинки 0 з ${todo.length}…`);
@@ -347,7 +381,7 @@ function registerIpc() {
   handle('bible:passage', (id, ref) => bibles.passage(id, ref));
 
   handle('project:list', () => projects.list());
-  handle('project:create', (init) => projects.create({ bibleId: (bibles.list()[0] || {}).id || '', ...init }));
+  handle('project:create', (init) => projects.create({ bibleId: (bibles.list()[0] || {}).id || '', hostId: ((settings.get('hosts') || [])[0] || {}).id || '', ...init }));
   handle('project:get', (id) => projects.get(id));
   handle('project:save', (p) => {
     const cur = projects.get(p.id);
@@ -355,9 +389,9 @@ function registerIpc() {
     const keep = Object.fromEntries(cur.scenes.map((s) => [s.id, s]));
     p.scenes = (p.scenes || []).map((s) => {
       const k = keep[s.id] || {};
-      return { ...s, id: s.id || newSceneId(), image: k.image || null, audio: k.audio || null, audioText: k.audioText || null, imageSource: k.imageSource, imageCredit: k.imageCredit, imagePick: k.imagePick, voice: k.voice };
+      return { ...s, id: s.id || newSceneId(), image: k.image || null, video: k.video || null, audio: k.audio || null, audioText: k.audioText || null, segments: k.segments || null, imageSource: k.imageSource, imageCredit: k.imageCredit, imagePick: k.imagePick, voice: k.voice };
     });
-    for (const s of cur.scenes) if (!p.scenes.find((x) => x.id === s.id)) { removeAsset(p.id, s.image); removeAsset(p.id, s.audio); }
+    for (const s of cur.scenes) if (!p.scenes.find((x) => x.id === s.id)) { removeAsset(p.id, s.image); removeAsset(p.id, s.audio); removeAsset(p.id, s.video); }
     p.render = cur.render; p.upload = cur.upload;
     return projects.save(p);
   });
@@ -367,6 +401,7 @@ function registerIpc() {
     const short = projects.create({
       title: src.title, topic: src.topic, reference: src.reference, bibleId: src.bibleId, bibleText: src.bibleText,
       audience: src.audience, extra: src.extra, format: 'short', length: 'short',
+      hostId: src.hostId, commentary: src.commentary, commentaryName: src.commentaryName,
     });
     return short;
   });
@@ -374,7 +409,7 @@ function registerIpc() {
   handle('file:show', (id, f) => { if (insideProject(id, f)) shell.showItemInFolder(f); });
   handle('file:url', (f) => pathToFileURL(f).href);
 
-  handle('scene:new', () => ({ id: newSceneId(), narration: '', imagePrompt: '', imageQuery: '', image: null, audio: null }));
+  handle('scene:new', () => ({ id: newSceneId(), narration: '', frame: '', caption: '', animation: 'puppet', fact: false, hostInFrame: false, imagePrompt: '', imageQuery: '', image: null, video: null, audio: null }));
   handle('scene:pickImage', async (id, sceneId) => {
     const r = await dialog.showOpenDialog(win, { properties: ['openFile'], filters: [{ name: 'Картинки', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'] }] });
     if (r.canceled) return projects.get(id);
@@ -396,6 +431,64 @@ function registerIpc() {
     return projects.save(p);
   });
   handle('scene:image', (id, sceneId) => imageScene(id, sceneId));
+  handle('scene:pickVideo', async (id, sceneId) => {
+    const r = await dialog.showOpenDialog(win, { properties: ['openFile'], filters: [{ name: 'Відео', extensions: ['mp4', 'mov', 'webm', 'm4v', 'mkv'] }] });
+    if (r.canceled) return projects.get(id);
+    const dir = path.join(projectDir(id), 'video');
+    fs.mkdirSync(dir, { recursive: true });
+    const dest = path.join(dir, `${sceneId}-${Date.now().toString(36)}${path.extname(r.filePaths[0]).toLowerCase()}`);
+    fs.copyFileSync(r.filePaths[0], dest);
+    const p = projects.get(id);
+    const s = p.scenes.find((x) => x.id === sceneId);
+    if (!s) { fs.rmSync(dest, { force: true }); return p; }
+    removeAsset(id, s.video);
+    s.video = dest;
+    return projects.save(p);
+  });
+  handle('scene:clearVideo', (id, sceneId) => {
+    const p = projects.get(id);
+    const s = p.scenes.find((x) => x.id === sceneId);
+    if (s) { removeAsset(id, s.video); s.video = null; }
+    return projects.save(p);
+  });
+  handle('project:importScript', (id, text) => {
+    const p = projects.get(id);
+    const host = hostOf(p);
+    const res = speech.importScript(text, { hostName: host && host.name });
+    for (const s of p.scenes) { removeAsset(id, s.audio); removeAsset(id, s.image); removeAsset(id, s.video); }
+    p.scenes = res.scenes.map((s) => ({ ...s, id: newSceneId(), image: null, video: null, audio: null, audioText: null, segments: null }));
+    if (!p.title && res.title) p.title = res.title;
+    if (!p.reference && res.reference) p.reference = res.reference;
+    p.scriptBy = 'import';
+    p.render = null;
+    return projects.save(p);
+  });
+  handle('hosts:addRef', async (hostId) => {
+    const r = await dialog.showOpenDialog(win, { properties: ['openFile', 'multiSelections'], filters: [{ name: 'Картинки', extensions: ['png', 'jpg', 'jpeg', 'webp'] }] });
+    if (r.canceled) return settings.public();
+    const dir = path.join(app.getPath('userData'), 'hosts');
+    fs.mkdirSync(dir, { recursive: true });
+    const hosts = JSON.parse(JSON.stringify(settings.get('hosts') || []));
+    const h = hosts.find((x) => x.id === hostId);
+    if (!h) throw new Error('Ведучого не знайдено.');
+    for (const f of r.filePaths) {
+      const dest = path.join(dir, `${hostId}-${Date.now().toString(36)}${path.extname(f).toLowerCase()}`);
+      fs.copyFileSync(f, dest);
+      h.refs = [...(h.refs || []), dest];
+    }
+    settings.update({ hosts });
+    return { ...settings.public(), providers: providers() };
+  });
+  handle('hosts:removeRef', (hostId, file) => {
+    const hosts = JSON.parse(JSON.stringify(settings.get('hosts') || []));
+    const h = hosts.find((x) => x.id === hostId);
+    if (h) {
+      h.refs = (h.refs || []).filter((f) => f !== file);
+      if (path.resolve(file).startsWith(path.resolve(app.getPath('userData'), 'hosts') + path.sep)) fs.rmSync(file, { force: true });
+    }
+    settings.update({ hosts });
+    return { ...settings.public(), providers: providers() };
+  });
   handle('scene:voice', (id, sceneId) => voiceScene(id, sceneId));
 
   handle('job:script', (id) => withJob(id, (sig) => stepScript(id, sig)));

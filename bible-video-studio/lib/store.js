@@ -10,14 +10,31 @@ const DEFAULTS = {
   scriptProvider: 'auto', // auto | claude | bible
   ttsProvider: 'auto', // auto | openai | elevenlabs | system | piper | none
   imageProvider: 'auto', // auto | openai | pexels | none
-  openaiVoice: 'onyx',
-  ttsInstructions: '',
+  // Голоси за ролями: оповідач, ведучий, Бог (порожнє = як в оповідача)
+  openaiVoice: 'sage',
+  openaiVoiceHost: 'verse',
+  openaiVoiceGod: 'onyx',
+  ttsInstructions: 'Спокійний, теплий голос оповідача біблійних історій. Чітка українська вимова, без поспіху, природні паузи.',
+  ttsInstructionsHost: 'Живий, дружній, трохи грайливий голос ведучого дитячого каналу. Говорить з цікавістю й усмішкою, чітка українська вимова.',
+  ttsInstructionsGod: 'Глибокий, повільний, величний і лагідний голос. Урочисто, з паузами, без театральності.',
   elevenVoiceId: '',
+  elevenVoiceHost: '',
+  elevenVoiceGod: '',
   systemVoice: '',
+  systemVoiceHost: '',
+  systemVoiceGod: '',
   speechRate: 1,
   piperPath: '',
   piperModel: '',
-  imageStyle: 'painterly biblical illustration, cinematic composition, warm golden light, rich detail',
+  piperModelHost: '',
+  piperModelGod: '',
+  godEcho: true,
+  // Паспорт стилю каналу: цей блок іде на початку кожного запиту на картинку
+  imageStyle: 'Classic hand-drawn 2D animated feature film style: near-realistic proportions, elegant expressive ink line work, painted gouache backgrounds with visible soft brush strokes, stylized simplified shapes, NOT photorealistic. Dramatic warm lighting, one main light source. Palette: deep indigo #1B1F3B, blue #2E4A7D, warm gold #F2C14E, cream #FFF1D0, sand #D9B98A, terracotta #B5562F, olive #6B7B3A. No text, no letters.',
+  hosts: [
+    { id: 'scribe', name: 'Юний писар', traits: 'a 12-year-old boy scribe with curly dark hair, a linen tunic, a woven belt and sandals, holding a scroll and a small oil lamp', refs: [] },
+    { id: 'shepherd', name: 'Пастух-дідусь', traits: 'a kind old shepherd with a long white beard, a striped woolen cloak, a wooden staff and a kind wrinkled face, together with his grey donkey with long ears and an expressive face, carrying a leather bag of scrolls', refs: [] },
+  ],
   musicPath: '',
   musicVolume: 0.25,
   subtitles: true,
@@ -108,6 +125,7 @@ class Projects {
     const id = Date.now().toString(36) + '-' + crypto.randomBytes(3).toString('hex');
     const p = {
       id, title: '', topic: '', reference: '', bibleId: '', bibleText: '', audience: 'family', format: 'long', length: 'medium', extra: '',
+      hostId: '', commentary: '', commentaryName: '',
       scenes: [], youtube: { title: '', description: '', tags: [], privacy: '', publishAt: '', madeForKids: false },
       thumbnailText: '', created: Date.now(), ...init,
     };

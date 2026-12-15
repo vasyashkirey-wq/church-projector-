@@ -1,5 +1,6 @@
 // Сценарій відео: або Claude пише переказ, або сцени складаються прямо з тексту Біблії.
 const Anthropic = require('@anthropic-ai/sdk');
+const { linesToText } = require('./speech');
 
 const MODEL = 'claude-opus-5-5';
 
@@ -12,11 +13,27 @@ const SCRIPT_SCHEMA = {
       items: {
         type: 'object',
         properties: {
-          narration: { type: 'string', description: 'Текст диктора для сцени' },
-          image_prompt: { type: 'string', description: 'English prompt for an illustration of this scene' },
+          frame: { type: 'string', description: 'Що на екрані (кадр), мовою озвучки' },
+          image_prompt: { type: 'string', description: 'English description of the picture for this scene' },
           image_query: { type: 'string', description: '2-4 English keywords for a stock photo search' },
+          lines: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                speaker: { type: 'string', enum: ['narrator', 'host', 'god'] },
+                text: { type: 'string' },
+              },
+              required: ['speaker', 'text'],
+              additionalProperties: false,
+            },
+          },
+          caption: { type: 'string', description: 'Короткий напис на екрані або порожній рядок' },
+          fact: { type: 'boolean', description: 'Сцена містить цікавинку з коментаря' },
+          host_in_frame: { type: 'boolean' },
+          animation: { type: 'string', enum: ['puppet', 'ai_video'] },
         },
-        required: ['narration', 'image_prompt', 'image_query'],
+        required: ['frame', 'image_prompt', 'image_query', 'lines', 'caption', 'fact', 'host_in_frame', 'animation'],
         additionalProperties: false,
       },
     },
@@ -29,21 +46,30 @@ const SCRIPT_SCHEMA = {
   additionalProperties: false,
 };
 
-const SYSTEM = `You write narration scripts for YouTube videos that retell Bible stories.
+const SYSTEM = `You write scripts for a YouTube channel that retells Bible stories as an animated series.
 
 Faithfulness comes first:
-- Retell what the passage says. Do not invent dialogue, names, motives or events that are not in Scripture. Where you add historical or cultural context, keep it well established and phrase it as context, not as part of the text.
-- Do not push one denomination's doctrine. A short closing reflection is fine if it stays with what the passage itself teaches.
-- Write the narration in the language you are asked for, in natural spoken style, with short sentences that read well aloud. Spell out numbers as words where a narrator would say them.
+- Retell what the passage says. Do not invent dialogue, names, motives or events that are not in Scripture. Where you add historical, linguistic or cultural context, keep it well established and present it as explanation, not as part of the text.
+- Do not push one denomination's doctrine. A short closing thought is fine if it stays with what the passage itself teaches.
+- God the Father never has a human form: in frames and image prompts He is present only as light, radiance, rays, cloud or fire, and as a voice. Jesus may be shown respectfully.
+
+Voices (each scene has one or more lines, in the narration language, natural spoken style, short sentences that read well aloud):
+- narrator: retells the story close to the Bible text and quotes it.
+- god: the words God speaks in the passage, exactly as in the Bible text, as their own line (the narrator introduces them, e.g. "And God said:").
+- host: only if a host character is given. A friendly guide who leads the viewer through the story, reacts, makes a light joke now and then, and explains one interesting detail at a time. Never mocks the text.
+
+Interesting facts ("fact": true): when a commentary text is provided, the host explains short, concrete facts from it (word meanings, context). Retell the commentary faithfully in simple words and do not attribute to it anything it does not say. Without a commentary, use only widely accepted facts, and use them sparingly.
 
 Scenes:
-- Each scene is one picture on screen plus the narration heard over it. Split at natural turns in the story.
-- image_prompt is in English and describes one illustration: setting, people, action, light, mood; historically plausible ancient Near Eastern clothing and places; "painterly, cinematic, warm light" style; no text, letters or captions in the image; no gore. Do not depict God the Father as a person: show light, fire, cloud or a voice from heaven instead. Jesus may be shown respectfully.
-- Repeat a character's look (age, hair, clothing colour) in every prompt where they appear, so the pictures stay consistent.
-- image_query is 2-4 plain English keywords for a stock-photo search (landscape, objects, mood), never names of people.
+- One picture or short clip plus the lines heard over it. Split at natural turns in the story. Each scene about 10-25 seconds.
+- frame: what the viewer sees, in the narration language, like a storyboard note (setting, action, light, what the host does).
+- image_prompt: in English, one illustration of that frame: setting, people, action, light, mood; historically plausible ancient Near Eastern clothing and places; no text or letters in the image; no gore. When the host is in the frame, describe him with his fixed traits. Repeat each character's look in every prompt where they appear.
+- caption: a short on-screen title when the frame calls for one (e.g. "In the beginning", "Day 1"), otherwise empty. Captions are added by the editor, never drawn into the picture.
+- animation: "ai_video" only for 3-5 key dramatic moments (e.g. light breaking through darkness), "puppet" for the rest.
+- image_query: 2-4 plain English keywords for a stock-photo search, never names of people.
 
 YouTube:
-- youtube_title: under 70 characters, honest and inviting, no clickbait, no ALL CAPS words except the thumbnail.
+- youtube_title: under 70 characters, honest and inviting, no clickbait.
 - youtube_description: 2-3 short paragraphs about the story, then the Bible reference, then 3-5 hashtags on the last line.
 - tags: 8-15 search tags in the narration language, plus a few in English.`;
 
@@ -61,7 +87,7 @@ function targetFor(format, length) {
 }
 
 /** Claude пише сценарій. Повертає { title, scenes:[{narration, imagePrompt, imageQuery}], youtube, thumbnailText }. */
-async function generateWithClaude({ apiKey, topic, reference, bibleText, audience, format, length, language, extra }) {
+async function generateWithClaude({ apiKey, topic, reference, bibleText, audience, format, length, language, extra, host, commentary, commentaryName }) {
   const client = new Anthropic({ apiKey });
   const t = targetFor(format, length);
   const lang = language === 'cs' ? 'Czech' : language === 'en' ? 'English' : language === 'ru' ? 'Russian' : 'Ukrainian';
@@ -69,6 +95,8 @@ async function generateWithClaude({ apiKey, topic, reference, bibleText, audienc
     `Story: ${topic || '(see reference)'}`,
     reference ? `Bible reference: ${reference}` : '',
     bibleText ? `Bible text of the passage (use it as the source; quote key lines from it verbatim):\n"""\n${bibleText}\n"""` : '',
+    host ? `Host character: ${host.name} — ${host.traits}. Use the host for the intro, the ending and the interesting facts.` : 'No host character in this video: use only narrator and god lines.',
+    commentary ? `Commentary for the interesting facts${commentaryName ? ' (' + commentaryName + ')' : ''}:\n"""\n${commentary}\n"""` : '',
     `Narration language: ${lang}.`,
     `Audience: ${AUDIENCE[audience] || AUDIENCE.family}.`,
     `Length: ${t.words} words of narration in total, ${t.scenes} scenes. ${t.note}`,
@@ -105,7 +133,16 @@ async function generateWithClaude({ apiKey, topic, reference, bibleText, audienc
   if (!Array.isArray(data.scenes) || !data.scenes.length) throw new Error('Сценарій без сцен. Спробуйте ще раз.');
   return {
     title: data.title,
-    scenes: data.scenes.map((s) => ({ narration: s.narration.trim(), imagePrompt: s.image_prompt.trim(), imageQuery: s.image_query.trim() })),
+    scenes: data.scenes.map((s) => ({
+      narration: linesToText(s.lines.filter((l) => l.text && l.text.trim()).map((l) => ({ speaker: host || l.speaker !== 'host' ? l.speaker : 'narrator', text: l.text }))),
+      frame: s.frame.trim(),
+      imagePrompt: s.image_prompt.trim(),
+      imageQuery: s.image_query.trim(),
+      caption: s.caption.trim(),
+      fact: !!s.fact,
+      hostInFrame: !!(host && s.host_in_frame),
+      animation: s.animation === 'ai_video' ? 'ai_video' : 'puppet',
+    })),
     youtube: { title: data.youtube_title, description: data.youtube_description, tags: data.tags },
     thumbnailText: data.thumbnail_text,
   };
@@ -147,7 +184,7 @@ function generateFromBible({ topic, reference, verses, bibleText, format }) {
   scenes[0] = intro + ' ' + scenes[0];
   return {
     title,
-    scenes: scenes.map((n) => ({ narration: n, imagePrompt: `${title}, biblical scene, painterly, cinematic, warm light, no text`, imageQuery: 'bible ancient landscape' })),
+    scenes: scenes.map((n) => ({ narration: 'Оповідач: ' + n, frame: '', imagePrompt: `${title}, biblical scene`, imageQuery: 'bible ancient landscape', caption: '', fact: false, hostInFrame: false, animation: 'puppet' })),
     youtube: {
       title: (title + (reference ? ' — ' + reference : '')).slice(0, 95),
       description: `${title}${reference ? ' (' + reference + ')' : ''}.\n\nТекст Святого Письма.\n\n#Біблія #БіблійніІсторії`,

@@ -2,6 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const ff = require('./ffmpeg');
+const { plainText } = require('./speech');
 
 const FPS = 30;
 const LEAD = 0.35; // пауза перед голосом у кожній сцені
@@ -81,9 +82,10 @@ function kenBurns(i, N, W, H) {
 }
 
 /** Кодує один кліп: картинка + (аудіо) + накладки PNG з часом показу. */
-async function encodeClip({ image, audio, overlays, watermark, dur, index, out, W, H, onTime, signal }) {
+async function encodeClip({ image, video, audio, overlays, watermark, dur, index, out, W, H, onTime, signal }) {
   const N = Math.max(1, Math.round(dur * FPS));
-  const args = ['-i', image];
+  // Власний кліп (напр. AI-відео з Canva) зациклюється на тривалість сцени, інакше — картинка з рухом камери
+  const args = video ? ['-stream_loop', '-1', '-i', video] : ['-i', image];
   if (audio) args.push('-i', audio);
   else args.push('-f', 'lavfi', '-t', dur.toFixed(3), '-i', 'anullsrc=r=48000:cl=stereo');
   let inputs = 2;
@@ -92,7 +94,9 @@ async function encodeClip({ image, audio, overlays, watermark, dur, index, out, 
   let wmIdx = null;
   if (watermark) { args.push('-i', watermark); wmIdx = inputs++; }
 
-  const f = [`[0:v]${kenBurns(index, N, W, H)}[v0]`];
+  const f = [video
+    ? `[0:v]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},setsar=1,fps=${FPS},trim=duration=${dur.toFixed(3)},setpts=PTS-STARTPTS[v0]`
+    : `[0:v]${kenBurns(index, N, W, H)}[v0]`];
   let last = 'v0';
   overlays.forEach((o, k) => {
     const nx = `v${k + 1}`;
@@ -165,19 +169,29 @@ async function renderProject({ project, dir, settings, graphics, toImageUrl, onP
     const s = scenes[i];
     const d = durations[i] || 3;
     const dur = LEAD + d + TAIL;
+    const video = s.video && fs.existsSync(s.video) ? s.video : null;
     let image = s.image && fs.existsSync(s.image) ? s.image : null;
-    if (!image) image = saveDataUrl(await graphics('background', { W, H, seed: i + 3 }), path.join(tmp, `bg${i}.png`));
+    if (!image && !video) image = saveDataUrl(await graphics('background', { W, H, seed: i + 3 }), path.join(tmp, `bg${i}.png`));
     const overlays = [];
-    const timed = timeChunks(chunkText(s.narration, maxChars), LEAD, d);
-    for (let k = 0; k < timed.length; k++) {
-      const c = timed[k];
-      srt.push({ start: timeline + c.start, end: timeline + c.end, text: c.text });
-      if (showSubs) {
-        const file = saveDataUrl(await graphics('subtitle', { W, H, text: c.text, vertical, style: settings.subtitleStyle || (vertical ? 'bold' : 'box') }), path.join(tmp, `sub${i}_${k}.png`));
-        overlays.push({ file, start: c.start, end: c.end });
+    if (s.caption && s.caption.trim()) {
+      const file = saveDataUrl(await graphics('caption', { W, H, text: s.caption.trim() }), path.join(tmp, `cap${i}.png`));
+      overlays.push({ file, start: 0.2, end: dur - 0.3 });
+    }
+    // Субтитри за репліками (з часом кожної репліки), щоб текст ішов синхронно з голосом
+    const segs = (s.segments && s.segments.length ? s.segments : [{ speaker: 'narrator', text: plainText(s.narration), start: 0, end: d }]);
+    const scale = s.segments && s.segments.length ? d / Math.max(0.01, s.segments[s.segments.length - 1].end) : 1;
+    let k = 0;
+    for (const seg of segs) {
+      const timed = timeChunks(chunkText(seg.text, maxChars), LEAD + seg.start * scale, (seg.end - seg.start) * scale);
+      for (const c of timed) {
+        srt.push({ start: timeline + c.start, end: timeline + c.end, text: c.text });
+        if (showSubs) {
+          const file = saveDataUrl(await graphics('subtitle', { W, H, text: c.text, vertical, speaker: seg.speaker, style: settings.subtitleStyle || (vertical ? 'bold' : 'box') }), path.join(tmp, `sub${i}_${k++}.png`));
+          overlays.push({ file, start: c.start, end: c.end });
+        }
       }
     }
-    clips.push({ image, audio: s.audio, overlays, dur });
+    clips.push({ image, video, audio: s.audio, overlays, dur });
     timeline += dur;
     progress(2 + (8 * (i + 1)) / scenes.length, 'Підготовка графіки…');
   }

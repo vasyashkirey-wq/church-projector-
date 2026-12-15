@@ -285,9 +285,35 @@
             h('option', { value: 'long', text: 'Відео 16:9', selected: p.format !== 'short' }), h('option', { value: 'short', text: 'Shorts 9:16', selected: p.format === 'short' })))),
         pr.script === 'claude' ? h('label', { class: 'f', style: 'margin-top:12px' }, 'Побажання до сценарію (необов’язково)',
           h('textarea', { rows: 2, value: p.extra, placeholder: 'Напр.: наприкінці коротко застосування для сучасного життя; більше уваги до віри Давида', oninput: bind(p, 'extra') })) : null),
+      h('div', { class: 'card' },
+        h('div', { class: 'row' },
+          h('label', { class: 'f' }, 'Ведучий серії', h('select', { onchange: bind(p, 'hostId') },
+            h('option', { value: '', text: 'Без ведучого (лише оповідач)' }),
+            (S.settings.hosts || []).map((x) => h('option', { value: x.id, text: x.name, selected: p.hostId === x.id })))),
+          h('label', { class: 'f' }, 'Джерело пояснень (для цікавинок 💡)', h('input', { type: 'text', value: p.commentaryName, placeholder: 'Напр.: Кейль-Деліч, Т1, «Створення світу»', oninput: bind(p, 'commentaryName') }))),
+        pr.script === 'claude' ? h('label', { class: 'f', style: 'margin-top:12px' }, 'Текст коментаря (вставте свій переклад; Claude візьме з нього цікавинки і не вигадуватиме інших)',
+          h('textarea', { rows: 5, value: p.commentary, placeholder: 'Необов’язково', oninput: bind(p, 'commentary') })) : null),
       h('div', { class: 'row' },
         h('button', { class: 'btn primary', disabled: running, onclick: genScript, text: p.scenes.length ? '↻ Згенерувати сценарій заново' : '✍ Згенерувати сценарій' }),
-        h('span', { class: 'hint', text: pr.script === 'claude' ? 'Сценарій напише Claude на основі уривку.' : 'Без ключа Claude: сцени складаються з самого тексту Біблії (диктор читає Писання).' })));
+        h('span', { class: 'hint', text: pr.script === 'claude' ? 'Сценарій напише Claude на основі уривку.' : 'Без ключа Claude: сцени складаються з самого тексту Біблії (диктор читає Писання).' })),
+      h('h2', { text: 'Або вставте готовий сценарій' }),
+      drawImport(p, running));
+  }
+
+  function drawImport(p, running) {
+    const ta = h('textarea', { rows: 8, placeholder: 'Скопіюйте сценарій з документа, напр.:\n\nСцена 1 · 0:00–0:12 🎭\nКадр: повна темрява. Ведучий запалює ліхтарик.\nВедучий: «Уяви: немає ні неба, ні землі…»\n\nСцена 2 🎬 💡\nКадр: на темряві проступає напис «На початку».\nОповідач: «…»' });
+    return h('div', { class: 'card' }, ta,
+      h('div', { class: 'row', style: 'margin-top:10px;align-items:center' },
+        h('button', { class: 'btn', disabled: running, onclick: async () => {
+          if (!ta.value.trim()) { toast('Вставте текст сценарію.', true); return; }
+          if (p.scenes.length && !confirm('Поточні сцени буде замінено. Продовжити?')) return;
+          await flushSave();
+          S.current = await call('project:importScript', p.id, ta.value);
+          await refreshList();
+          S.tab = 'scenes'; draw();
+          toast(`Імпортовано сцен: ${S.current.scenes.length}`);
+        }, text: '📋 Імпортувати сценарій' }),
+        h('span', { class: 'hint', text: 'Розпізнає «Сцена N», «Кадр:», репліки «Оповідач:», «Ведучий:», «Бог:», позначки 🎭 🎬 💡 і написи «…» з опису кадру. Слова Бога в репліках оповідача («І сказав Бог: «…»») озвучуються окремим голосом.' })));
   }
 
   async function fetchPassage(ta) {
@@ -317,7 +343,7 @@
           h('button', { class: 'btn', onclick: addScene, text: '＋ Додати сцену вручну' })));
     }
     const pr = S.settings.providers;
-    const words = p.scenes.reduce((a, s) => a + s.narration.split(/\s+/).filter(Boolean).length, 0);
+    const words = p.scenes.reduce((a, s) => a + plain(s.narration).split(/\s+/).filter(Boolean).length, 0);
     const mins = words / 130;
     return h('div', {},
       h('div', { class: 'row', style: 'margin-bottom:14px' },
@@ -330,6 +356,8 @@
       h('div', { class: 'row', style: 'margin-top:12px' }, h('button', { class: 'btn', disabled: running, onclick: addScene, text: '＋ Додати сцену' })));
   }
 
+  function plain(t) { return String(t || '').replace(/^[ \t]*(?:💡\s*)?(Оповідач|Ведучий|Ведуча|Бог|Диктор)[^:\n]{0,20}:/gim, ''); }
+
   function drawScene(p, s, i, running) {
     const busy = S.busyScenes.has(s.id);
     const audioOk = s.audio && s.audioText === s.narration.trim();
@@ -339,18 +367,30 @@
     return h('div', { class: 'scene' + (p.format === 'short' ? ' short' : '') },
       h('div', { class: 'scol' },
         h('div', { class: 'thumb' },
-          s.image ? h('img', { src: fileUrl(s.image), alt: '' }) : h('span', { text: 'Без картинки — буде фон' }),
+          s.video ? h('video', { src: fileUrl(s.video), muted: true, loop: true, preload: 'metadata', onmouseenter: (e) => e.target.play(), onmouseleave: (e) => e.target.pause(), style: 'width:100%;height:100%;object-fit:cover' })
+            : s.image ? h('img', { src: fileUrl(s.image), alt: '' }) : h('span', { text: s.animation === 'ai_video' ? '🎬 Тут має бути AI-відео (додайте кліп з Canva) або картинка' : 'Без картинки — буде фон' }),
           h('span', { class: 'num', text: String(i + 1) }),
           busy ? h('div', { class: 'busy', text: '⏳' }) : null),
         h('div', { class: 'imgbtns' },
           h('button', { class: 'btn small', disabled: lock || pr.images === 'none', onclick: () => sceneOp('scene:image', s), text: s.image ? '↻ Інша' : '🎨 Згенерувати' }),
           h('button', { class: 'btn small', disabled: lock, onclick: () => pickImage(s), text: '📁 Своя' }),
-          s.image ? h('button', { class: 'btn small ghost', disabled: lock, onclick: () => clearImage(s), text: '✕' }) : null),
+          s.image ? h('button', { class: 'btn small ghost', disabled: lock, onclick: () => clearImage(s), title: 'Прибрати картинку', text: '✕' }) : null),
+        h('div', { class: 'imgbtns' },
+          h('button', { class: 'btn small' + (s.animation === 'ai_video' && !s.video ? ' primary' : ''), disabled: lock, onclick: () => pickVideo(s), title: 'Кліп замість картинки (напр. AI-відео з Canva)', text: s.video ? '🎞 Інший кліп' : '🎞 Своє відео' }),
+          s.video ? h('button', { class: 'btn small ghost', disabled: lock, onclick: () => clearVideo(s), title: 'Прибрати кліп', text: '✕' }) : null),
         s.imageCredit ? h('div', { class: 'hint', text: s.imageCredit }) : null),
       h('div', { class: 'sbody' },
-        h('textarea', { class: 'narr', value: s.narration, disabled: running, placeholder: 'Текст диктора', oninput: bind(s, 'narration', () => { status.className = 'status warn'; status.textContent = s.audio ? 'текст змінено — переозвучте' : 'не озвучено'; }) }),
-        h('details', {}, h('summary', { text: 'Опис картинки (для генерації)' }),
-          h('textarea', { value: s.imagePrompt, disabled: running, placeholder: 'English: what is in the picture', oninput: bind(s, 'imagePrompt') }),
+        h('div', { class: 'row', style: 'gap:8px;align-items:center' },
+          h('select', { class: 'small', disabled: running, onchange: bind(s, 'animation', () => draw()), style: 'width:auto' },
+            h('option', { value: 'puppet', text: '🎭 Лялькова 2D', selected: s.animation !== 'ai_video' }),
+            h('option', { value: 'ai_video', text: '🎬 AI-відео', selected: s.animation === 'ai_video' })),
+          h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: s.fact, disabled: running, onchange: bind(s, 'fact') }), '💡 цікавинка'),
+          p.hostId ? h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: s.hostInFrame, disabled: running, onchange: bind(s, 'hostInFrame') }), 'ведучий у кадрі') : null,
+          h('input', { type: 'text', value: s.caption || '', disabled: running, placeholder: 'Напис на екрані (необов’язково)', oninput: bind(s, 'caption'), style: 'flex:1;min-width:160px' })),
+        h('label', { class: 'f' }, 'Кадр', h('textarea', { rows: 2, value: s.frame || '', disabled: running, placeholder: 'Що бачить глядач: місце, дія, світло, що робить ведучий', oninput: bind(s, 'frame'), style: 'min-height:48px' })),
+        h('textarea', { class: 'narr', value: s.narration, disabled: running, placeholder: 'Оповідач: …\nВедучий: …\nБог: …', oninput: bind(s, 'narration', () => { status.className = 'status warn'; status.textContent = s.audio ? 'текст змінено — переозвучте' : 'не озвучено'; }) }),
+        h('details', {}, h('summary', { text: 'Опис картинки для генерації (якщо порожньо — береться «Кадр»)' }),
+          h('textarea', { value: s.imagePrompt, disabled: running, placeholder: 'Що на картинці (краще англійською). Стиль каналу додається автоматично.', oninput: bind(s, 'imagePrompt') }),
           h('input', { type: 'text', value: s.imageQuery || '', disabled: running, placeholder: 'Ключові слова для пошуку фото (Pexels)', oninput: bind(s, 'imageQuery'), style: 'margin-top:6px' })),
         h('div', { class: 'sactions' },
           h('button', { class: 'btn small', disabled: lock || !s.narration.trim(), onclick: () => sceneOp('scene:voice', s), text: '🔊 Озвучити' }),
@@ -371,6 +411,8 @@
     try { mergeProject(await api.call(ch, p.id, s.id)); } catch (e) { toast(e.message, true); } finally { S.busyScenes.delete(s.id); if (S.current && S.current.id === p.id) draw(); }
   }
   async function pickImage(s) { await flushSave(); mergeProject(await call('scene:pickImage', S.current.id, s.id)); draw(); }
+  async function pickVideo(s) { await flushSave(); mergeProject(await call('scene:pickVideo', S.current.id, s.id)); draw(); }
+  async function clearVideo(s) { await flushSave(); mergeProject(await call('scene:clearVideo', S.current.id, s.id)); draw(); }
   async function clearImage(s) { await flushSave(); mergeProject(await call('scene:clearImage', S.current.id, s.id)); draw(); }
   async function addScene() { insertScene(S.current.scenes.length); }
   async function insertScene(at) {
@@ -497,23 +539,45 @@
         secret('pexelsKey', 'Pexels — безкоштовні фото', 'ключ Pexels', ['Безкоштовний ключ: pexels.com/api', 'https://www.pexels.com/api/'])),
       h('p', { class: 'hint', text: 'Орієнтовна вартість 5-хвилинного відео з AI: сценарій ~$0.05–0.15, голос OpenAI ~$0.05, 8–10 картинок ~$0.35–0.5.' })),
 
-      h('h2', { text: 'Голос' }),
-      h('div', { class: 'card' }, h('div', { class: 'grid2' },
-        h('label', { class: 'f' }, 'Голос OpenAI', sel('openaiVoice', ['onyx', 'ash', 'ballad', 'sage', 'verse', 'coral', 'alloy', 'echo', 'fable', 'nova', 'shimmer'].map((v) => [v, v]))),
-        h('label', { class: 'f' }, 'Інструкція для голосу OpenAI', txt('ttsInstructions', 'Спокійний, теплий голос оповідача…')),
-        h('label', { class: 'f' }, 'ElevenLabs Voice ID', txt('elevenVoiceId', 'напр. pNInz6obpgDQGcFmaJgB')),
-        h('label', { class: 'f' }, 'Системний голос', voices
-          ? h('select', { onchange: (e) => set({ systemVoice: e.target.value }) }, h('option', { value: '', text: 'За замовчуванням' }),
-            voices.map((v) => h('option', { value: v.id, text: `${v.name} (${v.lang})`, selected: st.systemVoice === v.id })))
-          : h('button', { class: 'btn small', onclick: async () => { S.voices = await call('voices:list'); draw(); }, text: 'Показати голоси системи' })),
-        h('label', { class: 'f' }, 'Швидкість мовлення (системний голос)', txt('speechRate', '1', 'number')),
-        h('div', {},
-          h('label', { class: 'f' }, 'Piper: програма', h('div', { class: 'keyrow' }, txt('piperPath', 'шлях до piper'), h('button', { class: 'btn small', onclick: async () => { const f = await call('settings:pickFile', 'piper'); if (f) set({ piperPath: f }); }, text: '…' }))),
-          h('label', { class: 'f', style: 'margin-top:6px' }, 'Piper: модель голосу (.onnx)', h('div', { class: 'keyrow' }, txt('piperModel', 'uk_UA-…onnx'), h('button', { class: 'btn small', onclick: async () => { const f = await call('settings:pickFile', 'piperModel'); if (f) set({ piperModel: f }); }, text: '…' }))))),
-      h('p', { class: 'hint', text: 'Безкоштовні голоси: на macOS є український голос «Lesya» (Системні параметри → Доступність → Озвучений вміст → Керування голосами). На Windows український голос додається через Параметри → Час і мова → Мовлення. Piper — безкоштовний офлайн-синтезатор з українськими моделями (github.com/rhasspy/piper).' })),
+      h('h2', { text: 'Голоси за ролями' }),
+      h('div', { class: 'card' },
+        h('p', { class: 'hint', style: 'margin-top:0', text: 'У сценарії три ролі: Оповідач, Ведучий і Бог. Порожнє поле ведучого чи Бога = той самий голос, що в оповідача.' }),
+        h('table', { class: 'roles' },
+          h('tr', {}, h('th'), h('th', { text: 'Оповідач' }), h('th', { text: 'Ведучий' }), h('th', { text: 'Бог' })),
+          h('tr', {}, h('td', { text: 'OpenAI: голос' }), ...['', 'Host', 'God'].map((sf) => h('td', {}, sel('openaiVoice' + sf, (sf ? [['', 'як оповідач']] : []).concat(['sage', 'onyx', 'ash', 'ballad', 'verse', 'coral', 'alloy', 'echo', 'fable', 'nova', 'shimmer'].map((v) => [v, v])))))),
+          h('tr', {}, h('td', { text: 'OpenAI: як говорити' }), ...['', 'Host', 'God'].map((sf) => h('td', {}, h('textarea', { rows: 3, value: st['ttsInstructions' + sf] || '', onchange: (e) => set({ ['ttsInstructions' + sf]: e.target.value }) })))),
+          h('tr', {}, h('td', { text: 'ElevenLabs Voice ID' }), ...['', 'Host', 'God'].map((sf) => h('td', {}, txt('elevenVoice' + (sf || 'Id'), sf ? 'як оповідач' : 'напр. pNInz6obpgDQGcFmaJgB')))),
+          h('tr', {}, h('td', { text: 'Системний голос' }), ...['', 'Host', 'God'].map((sf) => h('td', {}, voices
+            ? h('select', { onchange: (e) => set({ ['systemVoice' + sf]: e.target.value }) }, h('option', { value: '', text: sf ? 'як оповідач' : 'за замовчуванням' }),
+              voices.map((v) => h('option', { value: v.id, text: `${v.name} (${v.lang})`, selected: st['systemVoice' + sf] === v.id })))
+            : h('button', { class: 'btn small', onclick: async () => { S.voices = await call('voices:list'); draw(); }, text: 'Показати голоси' })))),
+          h('tr', {}, h('td', { text: 'Piper: модель .onnx' }), ...['', 'Host', 'God'].map((sf) => h('td', {}, h('div', { class: 'keyrow' }, txt('piperModel' + sf, sf ? 'як оповідач' : 'uk_UA-…onnx'),
+            h('button', { class: 'btn small', onclick: async () => { const f = await call('settings:pickFile', 'piperModel'); if (f) set({ ['piperModel' + sf]: f }); }, text: '…' })))))),
+        h('div', { class: 'grid2', style: 'margin-top:12px' },
+          h('div', { style: 'display:flex;flex-direction:column;gap:8px' },
+            chk('godEcho', 'Голос Бога: нижчий тон і глибоке відлуння'),
+            h('label', { class: 'f' }, 'Швидкість мовлення (системний голос)', txt('speechRate', '1', 'number'))),
+          h('label', { class: 'f' }, 'Piper: програма', h('div', { class: 'keyrow' }, txt('piperPath', 'шлях до piper'), h('button', { class: 'btn small', onclick: async () => { const f = await call('settings:pickFile', 'piper'); if (f) set({ piperPath: f }); }, text: '…' })))),
+        h('p', { class: 'hint', text: 'Безкоштовні голоси: на macOS є український голос «Lesya» (Системні параметри → Доступність → Озвучений вміст → Керування голосами). На Windows український голос додається через Параметри → Час і мова → Мовлення. Piper — безкоштовний офлайн-синтезатор з українськими моделями (github.com/rhasspy/piper).' })),
 
-      h('h2', { text: 'Картинки' }),
-      h('div', { class: 'card' }, h('label', { class: 'f' }, 'Стиль ілюстрацій (додається до кожного опису)', txt('imageStyle'))),
+      h('h2', { text: 'Стиль каналу (паспорт стилю)' }),
+      h('div', { class: 'card' },
+        h('label', { class: 'f' }, 'Цей блок іде на початку кожного запиту на картинку', h('textarea', { rows: 5, value: st.imageStyle, onchange: (e) => set({ imageStyle: e.target.value }) })),
+        h('p', { class: 'hint', text: 'Програма також додає: «без тексту в картинці» (написи накладаються під час монтажу) і композицію під формат (Shorts — головне в центрі кадру). Правило «Бог Отець — лише світло, сяйво, голос» вбудоване в сценарист.' })),
+
+      h('h2', { text: 'Ведучі' }),
+      h('div', { class: 'card' },
+        h('p', { class: 'hint', style: 'margin-top:0', text: 'Незмінні риси персонажа додаються до запиту, коли ведучий у кадрі. Ескізи-референси (наприклад, експорт з Canva) тримають обличчя й одяг однаковими — для цього потрібні картинки OpenAI.' }),
+        (st.hosts || []).map((x, hi) => h('div', { class: 'host' },
+          h('div', { class: 'row' },
+            h('label', { class: 'f', style: 'max-width:240px' }, 'Ім’я', h('input', { type: 'text', value: x.name, onchange: (e) => updateHost(hi, { name: e.target.value }) })),
+            h('label', { class: 'f' }, 'Незмінні риси (англійською — для генератора)', h('textarea', { rows: 2, value: x.traits, onchange: (e) => updateHost(hi, { traits: e.target.value }) }))),
+          h('div', { class: 'refs' },
+            (x.refs || []).map((f) => h('div', { class: 'ref' }, h('img', { src: fileUrl(f) }), h('button', { class: 'btn small ghost danger', onclick: async () => { S.settings = await call('hosts:removeRef', x.id, f); draw(); }, text: '✕' }))),
+            h('button', { class: 'btn small', onclick: async () => { S.settings = await call('hosts:addRef', x.id); draw(); }, text: '＋ Ескіз-референс' }),
+            h('span', { style: 'flex:1' }),
+            h('button', { class: 'btn small ghost danger', onclick: () => { if (confirm('Видалити ведучого «' + x.name + '»?')) set({ hosts: st.hosts.filter((_, j) => j !== hi) }); }, text: 'Видалити ведучого' })))),
+        h('button', { class: 'btn small', onclick: () => set({ hosts: [...(st.hosts || []), { id: 'h' + Date.now().toString(36), name: 'Новий ведучий', traits: '', refs: [] }] }), text: '＋ Додати ведучого' })),
 
       h('h2', { text: 'Монтаж' }),
       h('div', { class: 'card' }, h('div', { class: 'grid2' },
@@ -561,6 +625,10 @@
       h('p', { class: 'hint', style: 'margin-top:30px', text: `Версія ${S.info.version} · сценарії: ${S.info.models.script}` }));
   }
 
+  function updateHost(i, patch) {
+    const hosts = S.settings.hosts.map((x, j) => (j === i ? { ...x, ...patch } : x));
+    saveSettings({ hosts });
+  }
   async function saveSettings(patch) {
     S.settings = await call('settings:set', patch);
     drawEngines();
