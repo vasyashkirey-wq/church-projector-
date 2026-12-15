@@ -1,0 +1,43 @@
+name: Build Bible Video Studio (Windows + macOS)
+
+# Окрема збірка «Біблійної Відеостудії» з папки bible-video-studio/.
+# Запуск: тег виду studio-v1.0.0 або вручну (Run workflow).
+# Інсталятори з'являються в артефактах запуску (Actions → цей запуск → Artifacts).
+on:
+  push:
+    tags:
+      - 'studio-v*'
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: build-win
+          - os: macos-latest
+            target: build-mac
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: bible-video-studio
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: npm install --no-audit --no-fund
+      - run: npm test
+      - name: Build installer
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npm run ${{ matrix.target }} -- --publish never
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bible-video-studio-${{ matrix.os }}
+          path: |
+            bible-video-studio/dist/*.exe
+            bible-video-studio/dist/*.dmg
+          if-no-files-found: error

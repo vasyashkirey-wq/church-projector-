@@ -1,0 +1,612 @@
+// Інтерфейс Біблійної Відеостудії. Без фреймворків: h() будує DOM, текст — завжди через textContent.
+(function () {
+  const api = window.api;
+  const S = {
+    page: 'home', tab: 'story', settings: null, projects: [], current: null, bibles: [], voices: null,
+    running: new Set(), progress: {}, busyScenes: new Set(), channel: undefined,
+  };
+  const $main = document.getElementById('main');
+
+  // ---------- утиліти ----------
+  function h(tag, attrs, ...kids) {
+    const el = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (v == null || v === false) continue;
+      if (k === 'class') el.className = v;
+      else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+      else if (k === 'value') el.value = v;
+      else if (k === 'checked') el.checked = !!v;
+      else if (k === 'text') el.textContent = v;
+      else el.setAttribute(k, v === true ? '' : v);
+    }
+    for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+    return el;
+  }
+  function fileUrl(p) {
+    if (!p) return '';
+    let s = p.replace(/\\/g, '/');
+    if (!s.startsWith('/')) s = '/' + s;
+    return 'file://' + encodeURI(s).replace(/#/g, '%23').replace(/\?/g, '%3F');
+  }
+  let toastTimer;
+  function toast(msg, err) {
+    const t = document.getElementById('toast');
+    t.textContent = msg;
+    t.className = 'toast' + (err ? ' err' : '');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.add('hidden'), err ? 9000 : 3500);
+  }
+  async function call(ch, ...args) {
+    try { return await api.call(ch, ...args); } catch (e) { toast(e.message, true); throw e; }
+  }
+  function debounce(fn, ms) { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; }
+  const LABELS = {
+    claude: 'Claude', bible: 'текст Біблії', openai: 'OpenAI', elevenlabs: 'ElevenLabs', system: 'системний голос',
+    piper: 'Piper', none: 'без', pexels: 'Pexels (фото)',
+  };
+  const FREE = ['bible', 'system', 'piper', 'none', 'pexels'];
+
+  // ---------- навігація ----------
+  document.querySelectorAll('.nav').forEach((b) => b.addEventListener('click', () => go(b.dataset.page)));
+  document.getElementById('newLong').addEventListener('click', () => newProject('long'));
+  document.getElementById('newShort').addEventListener('click', () => newProject('short'));
+
+  function go(page) {
+    if (page !== 'project') S.current = null;
+    S.page = page;
+    document.querySelectorAll('.nav').forEach((b) => b.classList.toggle('active', b.dataset.page === page));
+    draw();
+    drawList();
+  }
+
+  async function newProject(format) {
+    await flushSave();
+    const p = await call('project:create', { format, length: format === 'short' ? 'short' : 'medium' });
+    await refreshList();
+    openProject(p.id, 'story');
+  }
+
+  async function openProject(id, tab) {
+    await flushSave();
+    S.current = await call('project:get', id);
+    S.page = 'project';
+    S.tab = tab || (S.current.scenes.length ? 'scenes' : 'story');
+    document.querySelectorAll('.nav').forEach((b) => b.classList.remove('active'));
+    draw();
+    drawList();
+  }
+
+  async function refreshList() {
+    S.projects = await call('project:list');
+    drawList();
+  }
+
+  function drawList() {
+    const el = document.getElementById('projectList');
+    el.replaceChildren(...S.projects.map((p) => h('div', {
+      class: 'pitem' + (S.current && S.current.id === p.id ? ' active' : ''), onclick: () => openProject(p.id),
+    },
+    h('div', { class: 't', text: p.title || 'Без назви' }),
+    h('div', { class: 'm' }, h('span', { text: p.format === 'short' ? 'Shorts' : '16:9' }), p.reference ? h('span', { text: '· ' + p.reference }) : null,
+      p.uploaded ? h('span', { text: '· ✅ YouTube' }) : p.rendered ? h('span', { text: '· 🎬 готове' }) : null,
+      S.running.has(p.id) ? h('span', { text: '· ⏳' }) : null))));
+  }
+
+  function drawEngines() {
+    const pr = S.settings.providers;
+    const chip = (name, v) => h('span', { class: 'chip' + (FREE.includes(v) ? '' : ' ai') }, name + ': ', h('b', { text: LABELS[v] || v }));
+    document.getElementById('engines').replaceChildren(chip('Сценарій', pr.script), chip('Голос', pr.tts), chip('Картинки', pr.images === 'none' ? 'none' : pr.images));
+  }
+
+  // ---------- збереження проєкту ----------
+  let pendingSave = null;
+  const saveSoon = debounce(() => flushSave(), 700);
+  function touch() { pendingSave = true; saveSoon(); }
+  async function flushSave() {
+    if (!pendingSave || !S.current) return;
+    pendingSave = null;
+    try {
+      const saved = await api.call('project:save', S.current);
+      if (S.current && saved.id === S.current.id) {
+        // оновлюємо лише службові поля, щоб не збити курсор у полях вводу
+        S.current.updated = saved.updated;
+      }
+      const li = S.projects.find((x) => x.id === saved.id);
+      if (li && (li.title !== saved.title || li.reference !== saved.reference)) { li.title = saved.title; li.reference = saved.reference; drawList(); }
+    } catch (e) { toast('Не вдалося зберегти: ' + e.message, true); }
+  }
+  function bind(obj, key, after) {
+    return (e) => {
+      obj[key] = e.target.type === 'checkbox' ? e.target.checked : e.target.value;
+      touch();
+      if (after) after(e);
+    };
+  }
+
+  // ---------- задачі (довгі операції) ----------
+  api.onProgress((p) => {
+    S.progress[p.projectId] = p;
+    if (S.current && S.current.id === p.projectId) drawJobBar();
+  });
+
+  async function runJob(ch, ...args) {
+    const p = S.current;
+    await flushSave();
+    S.running.add(p.id);
+    S.progress[p.id] = { pct: 0, msg: 'Починаю…' };
+    draw(); drawList();
+    try {
+      const res = await api.call(ch, p.id, ...args);
+      if (res && res.id) mergeProject(res);
+      return res;
+    } catch (e) {
+      if (!/Скасовано/.test(e.message)) toast(e.message, true);
+      await reload(p.id);
+      return null;
+    } finally {
+      S.running.delete(p.id);
+      delete S.progress[p.id];
+      await refreshList();
+      if (S.current && S.current.id === p.id) draw();
+    }
+  }
+
+  async function reload(id) {
+    if (S.current && S.current.id === id) S.current = await api.call('project:get', id);
+  }
+  function mergeProject(res) {
+    if (S.current && S.current.id === res.id) S.current = res;
+  }
+
+  function drawJobBar() {
+    const bar = document.getElementById('jobbar');
+    if (!bar || !S.current) return;
+    const fill = bar.querySelector('.bar > div');
+    if (!fill) return; // зараз нічого не виконується
+    const pr = S.progress[S.current.id];
+    fill.style.width = (pr ? pr.pct : 0) + '%';
+    bar.querySelector('.jobmsg').textContent = pr ? pr.msg : '';
+  }
+
+  // ---------- головна ----------
+  function drawHome() {
+    const pr = S.settings.providers;
+    const needSetup = !S.bibles.length && pr.script === 'bible';
+    return h('div', { class: 'empty' },
+      h('h1', { text: 'Відео з біблійними історіями для YouTube' }),
+      h('p', { text: 'Оберіть історію — програма напише сценарій, підбере картинки, озвучить, змонтує й опублікує відео.' }),
+      h('div', { class: 'steps' },
+        h('div', { class: 'step' }, h('b', { text: '1. Історія' }), 'Назва або посилання на уривок (наприклад, «Луки 15:11-32»).'),
+        h('div', { class: 'step' }, h('b', { text: '2. Сцени' }), 'Перевірте текст диктора й картинки. Будь-що можна змінити.'),
+        h('div', { class: 'step' }, h('b', { text: '3. Відео' }), 'Рендер 16:9 або Shorts 9:16: рух камери, субтитри, музика.'),
+        h('div', { class: 'step' }, h('b', { text: '4. YouTube' }), 'Назва, опис, теги й обкладинка — і завантаження одним кліком.')),
+      h('div', { class: 'row', style: 'justify-content:center' },
+        h('button', { class: 'btn primary', onclick: () => newProject('long'), text: '＋ Нове відео 16:9' }),
+        h('button', { class: 'btn', onclick: () => newProject('short'), text: '＋ Новий Shorts' }),
+        h('button', { class: 'btn', onclick: () => go('settings'), text: '⚙ Налаштування' })),
+      needSetup ? h('p', { class: 'hint', style: 'margin-top:24px' },
+        'Порада: без ключа Claude сценарій складається з тексту Біблії. Імпортуйте переклад у налаштуваннях або вставляйте текст уривку вручну.') : null);
+  }
+
+  // ---------- проєкт ----------
+  function drawProject() {
+    const p = S.current;
+    const running = S.running.has(p.id);
+    const tabs = [
+      ['story', 'Історія', !!p.scenes.length],
+      ['scenes', 'Сцени', p.scenes.length && p.scenes.every((s) => s.audio && s.audioText === s.narration.trim())],
+      ['video', 'Відео', !!(p.render && p.render.video)],
+      ['youtube', 'YouTube', !!(p.upload && p.upload.url)],
+    ];
+    const body = { story: drawStory, scenes: drawScenes, video: drawVideo, youtube: drawYoutube }[S.tab](p, running);
+    return h('div', {},
+      h('div', { class: 'phead' },
+        h('div', { class: 'grow' },
+          h('input', { type: 'text', class: 'titleInput', value: p.title, placeholder: 'Назва історії', oninput: bind(p, 'title') }),
+          h('div', { class: 'hint', text: (p.format === 'short' ? 'YouTube Shorts · 9:16 · до 60 с' : 'Відео 16:9') + (p.reference ? ' · ' + p.reference : '') })),
+        h('button', { class: 'btn', onclick: () => call('project:openFolder', p.id), text: '📁 Папка' }),
+        p.format === 'long' ? h('button', { class: 'btn', disabled: running, onclick: makeShort, text: '📱 Зробити Shorts' }) : null,
+        h('button', { class: 'btn danger', disabled: running, onclick: deleteProject, text: 'Видалити' })),
+      h('div', { class: 'tabs' }, tabs.map(([id, name, done], i) => h('button', {
+        class: 'tab' + (S.tab === id ? ' active' : '') + (done ? ' done' : ''), onclick: async () => { await flushSave(); S.tab = id; draw(); },
+      }, h('span', { class: 'n', text: done ? '✓' : String(i + 1) }), name))),
+      body,
+      h('div', { class: 'jobbar', id: 'jobbar' },
+        running
+          ? [h('div', { class: 'jobmsg' }), h('div', { class: 'bar' }, h('div')), h('button', { class: 'btn', onclick: () => api.call('job:cancel', p.id), text: 'Скасувати' })]
+          : [
+            h('div', { class: 'jobmsg', text: nextHint(p) }),
+            h('div', { style: 'flex:1' }),
+            h('button', { class: 'btn primary', onclick: () => doAll(false), title: 'Сценарій (якщо немає) → картинки → озвучка → рендер', text: '⚡ Зробити відео' }),
+          ]));
+  }
+
+  function nextHint(p) {
+    if (!p.scenes.length) return 'Заповніть історію і натисніть «Зробити відео» — або пройдіть кроки по черзі.';
+    if (!(p.render && p.render.video)) return 'Сцени готові до перевірки. «Зробити відео» додасть відсутні картинки й озвучку та змонтує відео.';
+    if (!(p.upload && p.upload.url)) return 'Відео готове. Перевірте його і завантажте на YouTube.';
+    return 'Опубліковано: ' + p.upload.url;
+  }
+
+  async function doAll(upload) {
+    const p = S.current;
+    if (!p.scenes.length && !p.title && !p.topic && !p.reference && !p.bibleText) { S.tab = 'story'; draw(); toast('Спершу вкажіть історію: назву або посилання на уривок.', true); return; }
+    const res = await runJob('job:all', { upload });
+    if (res) { S.tab = 'video'; draw(); toast('Відео готове!'); }
+  }
+
+  async function makeShort() {
+    await flushSave();
+    const p = await call('project:makeShort', S.current.id);
+    await refreshList();
+    await openProject(p.id, 'story');
+    toast('Створено Shorts-проєкт. Натисніть «Згенерувати сценарій» або «Зробити відео».');
+  }
+
+  async function deleteProject() {
+    if (!confirm('Видалити проєкт «' + (S.current.title || 'Без назви') + '» разом з усіма файлами?')) return;
+    await call('project:delete', S.current.id);
+    S.current = null;
+    await refreshList();
+    go('home');
+  }
+
+  // ----- крок 1: історія -----
+  function drawStory(p, running) {
+    const pr = S.settings.providers;
+    const bibleSel = h('select', { onchange: bind(p, 'bibleId') },
+      h('option', { value: '', text: S.bibles.length ? '— не використовувати —' : '— немає імпортованих перекладів —' }),
+      S.bibles.map((b) => h('option', { value: b.id, text: b.name, selected: b.id === p.bibleId })));
+    const ta = h('textarea', { rows: 8, value: p.bibleText, placeholder: 'Необов’язково: вставте текст уривку. Якщо обрано переклад і посилання — можна підтягнути автоматично.', oninput: bind(p, 'bibleText') });
+    const lenSel = p.format === 'short'
+      ? h('select', { disabled: true }, h('option', { text: 'Shorts: до 60 секунд' }))
+      : h('select', { onchange: bind(p, 'length') },
+        [['medium', '3–5 хвилин'], ['long', '6–9 хвилин'], ['xl', '10–14 хвилин']].map(([v, t]) => h('option', { value: v, text: t, selected: p.length === v })));
+    return h('div', {},
+      h('div', { class: 'card' },
+        h('div', { class: 'row' },
+          h('label', { class: 'f' }, 'Історія (про що відео)', h('input', { type: 'text', value: p.topic, placeholder: 'Напр.: Давид і Голіат; Притча про блудного сина', oninput: (e) => {
+            // Назва повторює тему, доки користувач не змінив її сам
+            if (!p.title || p.title === p.topic) { p.title = e.target.value; const ti = document.querySelector('.titleInput'); if (ti) ti.value = p.title; }
+            p.topic = e.target.value; touch();
+          } })),
+          h('label', { class: 'f' }, 'Посилання на уривок', h('input', { type: 'text', value: p.reference, placeholder: 'Напр.: 1 Самуїла 17:1-50', oninput: bind(p, 'reference') }))),
+        h('div', { class: 'row', style: 'margin-top:12px' },
+          h('label', { class: 'f' }, 'Переклад Біблії', bibleSel),
+          h('button', { class: 'btn', onclick: () => fetchPassage(ta), text: '📖 Підтягнути текст' }),
+          h('button', { class: 'btn ghost', onclick: () => go('settings'), text: 'Імпортувати переклад…' })),
+        h('label', { class: 'f', style: 'margin-top:12px' }, 'Текст уривку', ta)),
+      h('div', { class: 'card' },
+        h('div', { class: 'row' },
+          h('label', { class: 'f' }, 'Для кого', h('select', { onchange: bind(p, 'audience') },
+            [['family', 'Сімейний перегляд'], ['adults', 'Дорослі'], ['kids', 'Діти 6–10 років']].map(([v, t]) => h('option', { value: v, text: t, selected: p.audience === v })))),
+          h('label', { class: 'f' }, 'Тривалість', lenSel),
+          h('label', { class: 'f' }, 'Формат', h('select', { onchange: (e) => { p.format = e.target.value; if (p.format === 'short') p.length = 'short'; else if (p.length === 'short') p.length = 'medium'; touch(); draw(); } },
+            h('option', { value: 'long', text: 'Відео 16:9', selected: p.format !== 'short' }), h('option', { value: 'short', text: 'Shorts 9:16', selected: p.format === 'short' })))),
+        pr.script === 'claude' ? h('label', { class: 'f', style: 'margin-top:12px' }, 'Побажання до сценарію (необов’язково)',
+          h('textarea', { rows: 2, value: p.extra, placeholder: 'Напр.: наприкінці коротко застосування для сучасного життя; більше уваги до віри Давида', oninput: bind(p, 'extra') })) : null),
+      h('div', { class: 'row' },
+        h('button', { class: 'btn primary', disabled: running, onclick: genScript, text: p.scenes.length ? '↻ Згенерувати сценарій заново' : '✍ Згенерувати сценарій' }),
+        h('span', { class: 'hint', text: pr.script === 'claude' ? 'Сценарій напише Claude на основі уривку.' : 'Без ключа Claude: сцени складаються з самого тексту Біблії (диктор читає Писання).' })));
+  }
+
+  async function fetchPassage(ta) {
+    const p = S.current;
+    if (!p.bibleId) { toast('Оберіть переклад (або імпортуйте його в налаштуваннях).', true); return; }
+    if (!p.reference) { toast('Вкажіть посилання, напр. «Луки 15:11-32».', true); return; }
+    const r = await call('bible:passage', p.bibleId, p.reference);
+    p.bibleText = r.text;
+    ta.value = r.text;
+    touch();
+    toast(`Підтягнуто ${r.verses.length} віршів: ${r.label}`);
+  }
+
+  async function genScript() {
+    const p = S.current;
+    if (!p.topic && !p.reference && !p.bibleText && !p.title) { toast('Вкажіть історію або посилання на уривок.', true); return; }
+    if (p.scenes.length && !confirm('Поточні сцени, картинки й озвучку буде замінено. Продовжити?')) return;
+    const res = await runJob('job:script');
+    if (res) { S.tab = 'scenes'; draw(); }
+  }
+
+  // ----- крок 2: сцени -----
+  function drawScenes(p, running) {
+    if (!p.scenes.length) {
+      return h('div', { class: 'card' }, h('p', { text: 'Сцен ще немає.' }),
+        h('div', { class: 'row' }, h('button', { class: 'btn primary', onclick: () => { S.tab = 'story'; draw(); }, text: '← До історії' }),
+          h('button', { class: 'btn', onclick: addScene, text: '＋ Додати сцену вручну' })));
+    }
+    const pr = S.settings.providers;
+    const words = p.scenes.reduce((a, s) => a + s.narration.split(/\s+/).filter(Boolean).length, 0);
+    const mins = words / 130;
+    return h('div', {},
+      h('div', { class: 'row', style: 'margin-bottom:14px' },
+        h('button', { class: 'btn', disabled: running || pr.images === 'none', onclick: () => runJob('job:images', false), text: '🎨 Картинки для всіх без картинки' }),
+        h('button', { class: 'btn', disabled: running, onclick: () => runJob('job:voice', false), text: '🔊 Озвучити нові й змінені' }),
+        h('div', { style: 'flex:1' }),
+        h('span', { class: 'hint', text: `${p.scenes.length} сцен · ~${words} слів · ≈ ${mins < 1 ? Math.round(mins * 60) + ' с' : mins.toFixed(1) + ' хв'}` })),
+      pr.images === 'none' ? h('p', { class: 'hint', text: 'Картинки: ключів OpenAI/Pexels немає — додайте власні картинки або залиште фон за замовчуванням.' }) : null,
+      h('div', { class: 'scenes' }, p.scenes.map((s, i) => drawScene(p, s, i, running))),
+      h('div', { class: 'row', style: 'margin-top:12px' }, h('button', { class: 'btn', disabled: running, onclick: addScene, text: '＋ Додати сцену' })));
+  }
+
+  function drawScene(p, s, i, running) {
+    const busy = S.busyScenes.has(s.id);
+    const audioOk = s.audio && s.audioText === s.narration.trim();
+    const status = h('span', { class: 'status ' + (audioOk ? 'ok' : s.audio ? 'warn' : ''), text: audioOk ? '✓ озвучено' : s.audio ? 'текст змінено — переозвучте' : 'не озвучено' });
+    const pr = S.settings.providers;
+    const lock = running || busy;
+    return h('div', { class: 'scene' + (p.format === 'short' ? ' short' : '') },
+      h('div', { class: 'scol' },
+        h('div', { class: 'thumb' },
+          s.image ? h('img', { src: fileUrl(s.image), alt: '' }) : h('span', { text: 'Без картинки — буде фон' }),
+          h('span', { class: 'num', text: String(i + 1) }),
+          busy ? h('div', { class: 'busy', text: '⏳' }) : null),
+        h('div', { class: 'imgbtns' },
+          h('button', { class: 'btn small', disabled: lock || pr.images === 'none', onclick: () => sceneOp('scene:image', s), text: s.image ? '↻ Інша' : '🎨 Згенерувати' }),
+          h('button', { class: 'btn small', disabled: lock, onclick: () => pickImage(s), text: '📁 Своя' }),
+          s.image ? h('button', { class: 'btn small ghost', disabled: lock, onclick: () => clearImage(s), text: '✕' }) : null),
+        s.imageCredit ? h('div', { class: 'hint', text: s.imageCredit }) : null),
+      h('div', { class: 'sbody' },
+        h('textarea', { class: 'narr', value: s.narration, disabled: running, placeholder: 'Текст диктора', oninput: bind(s, 'narration', () => { status.className = 'status warn'; status.textContent = s.audio ? 'текст змінено — переозвучте' : 'не озвучено'; }) }),
+        h('details', {}, h('summary', { text: 'Опис картинки (для генерації)' }),
+          h('textarea', { value: s.imagePrompt, disabled: running, placeholder: 'English: what is in the picture', oninput: bind(s, 'imagePrompt') }),
+          h('input', { type: 'text', value: s.imageQuery || '', disabled: running, placeholder: 'Ключові слова для пошуку фото (Pexels)', oninput: bind(s, 'imageQuery'), style: 'margin-top:6px' })),
+        h('div', { class: 'sactions' },
+          h('button', { class: 'btn small', disabled: lock || !s.narration.trim(), onclick: () => sceneOp('scene:voice', s), text: '🔊 Озвучити' }),
+          s.audio ? h('audio', { controls: true, preload: 'none', src: fileUrl(s.audio) }) : null,
+          status,
+          h('span', { class: 'sp' }),
+          h('button', { class: 'btn small ghost', disabled: lock || i === 0, onclick: () => moveScene(i, -1), title: 'Вище', text: '↑' }),
+          h('button', { class: 'btn small ghost', disabled: lock || i === p.scenes.length - 1, onclick: () => moveScene(i, 1), title: 'Нижче', text: '↓' }),
+          h('button', { class: 'btn small ghost', disabled: lock, onclick: () => insertScene(i + 1), title: 'Нова сцена після цієї', text: '＋' }),
+          h('button', { class: 'btn small ghost danger', disabled: lock, onclick: () => removeScene(i), title: 'Видалити сцену', text: '🗑' }))));
+  }
+
+  async function sceneOp(ch, s) {
+    const p = S.current;
+    await flushSave();
+    S.busyScenes.add(s.id);
+    draw();
+    try { mergeProject(await api.call(ch, p.id, s.id)); } catch (e) { toast(e.message, true); } finally { S.busyScenes.delete(s.id); if (S.current && S.current.id === p.id) draw(); }
+  }
+  async function pickImage(s) { await flushSave(); mergeProject(await call('scene:pickImage', S.current.id, s.id)); draw(); }
+  async function clearImage(s) { await flushSave(); mergeProject(await call('scene:clearImage', S.current.id, s.id)); draw(); }
+  async function addScene() { insertScene(S.current.scenes.length); }
+  async function insertScene(at) {
+    const s = await call('scene:new');
+    S.current.scenes.splice(at, 0, s);
+    touch(); await flushSave(); S.tab = 'scenes'; draw();
+  }
+  async function moveScene(i, d) {
+    const a = S.current.scenes;
+    [a[i], a[i + d]] = [a[i + d], a[i]];
+    touch(); await flushSave(); draw();
+  }
+  async function removeScene(i) {
+    if (!confirm('Видалити сцену ' + (i + 1) + '?')) return;
+    S.current.scenes.splice(i, 1);
+    touch(); await flushSave(); draw();
+  }
+
+  // ----- крок 3: відео -----
+  function drawVideo(p, running) {
+    const r = p.render;
+    const has = r && r.video;
+    const st = S.settings;
+    return h('div', {},
+      h('div', { class: 'row', style: 'margin-bottom:14px' },
+        h('button', { class: 'btn primary', disabled: running || !p.scenes.length, onclick: async () => { const x = await runJob('job:render'); if (x) toast('Відео готове!'); }, text: has ? '↻ Перерендерити' : '🎬 Зібрати відео' }),
+        has ? h('button', { class: 'btn', onclick: () => call('file:show', p.id, r.video), text: 'Показати файл' }) : null,
+        h('div', { style: 'flex:1' }),
+        h('span', { class: 'hint', text: `Музика: ${st.musicPath ? st.musicPath.split(/[\\/]/).pop() : 'немає'} · Субтитри: ${st.subtitles ? 'так' : 'ні'} · Заставки: ${st.intro ? 'так' : 'ні'}` }),
+        h('button', { class: 'btn small ghost', onclick: () => go('settings'), text: 'змінити' })),
+      has ? h('div', { class: 'preview' + (p.format === 'short' ? ' short' : '') },
+        h('video', { controls: true, src: fileUrl(r.video) + '?t=' + (r.at || 0), poster: r.thumbnail ? fileUrl(r.thumbnail) + '?t=' + (r.thumbAt || r.at || 0) : null }),
+        h('div', {},
+          h('div', { class: 'card' },
+            h('div', { class: 'hint', text: `Тривалість: ${fmtDur(r.duration)}` }),
+            h('div', { class: 'hint', text: 'Субтитри також збережено окремим файлом .srt — їх можна додати на YouTube.' })),
+          r.thumbnail ? h('div', { class: 'card' },
+            h('div', { class: 'hint', style: 'margin-bottom:8px', text: 'Обкладинка' }),
+            h('img', { class: 'thumbImg', src: fileUrl(r.thumbnail) + '?t=' + (r.thumbAt || r.at || 0) }),
+            h('label', { class: 'f', style: 'margin-top:10px' }, 'Текст на обкладинці', h('input', { type: 'text', value: p.thumbnailText, oninput: bind(p, 'thumbnailText') })),
+            p.scenes.some((s) => s.image) ? h('label', { class: 'f', style: 'margin-top:8px' }, 'Картинка з сцени', h('select', { onchange: bind(p, 'thumbnailSceneId') },
+              p.scenes.map((s, i) => (s.image ? h('option', { value: s.id, text: 'Сцена ' + (i + 1), selected: p.thumbnailSceneId === s.id }) : null)))) : null,
+            h('button', { class: 'btn small', style: 'margin-top:8px', disabled: running, onclick: () => runJob('job:thumbnail'), text: '↻ Оновити обкладинку' })) : null))
+        : h('div', { class: 'card' }, h('p', { text: 'Відео ще не зібране.' }),
+          h('p', { class: 'hint', text: 'Сцени без озвучки буде озвучено автоматично. Рендер займає приблизно стільки ж часу, скільки триває відео.' })));
+  }
+  function fmtDur(s) { s = Math.round(s || 0); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); }
+
+  // ----- крок 4: YouTube -----
+  function drawYoutube(p, running) {
+    const y = p.youtube;
+    const st = S.settings;
+    const ready = p.render && p.render.video;
+    const tagsStr = (y.tags || []).join(', ');
+    const titleCount = h('div', { class: 'counter' });
+    const updCount = () => { titleCount.textContent = (y.title || '').length + '/100'; titleCount.className = 'counter' + ((y.title || '').length > 100 ? ' bad' : ''); };
+    updCount();
+    const connected = st.has_youtubeTokens;
+    return h('div', {},
+      !connected ? h('div', { class: 'card' }, h('b', { text: 'YouTube не підключено. ' }), 'Підключіть канал у ',
+        h('a', { href: '#', onclick: (e) => { e.preventDefault(); go('settings'); }, text: 'налаштуваннях' }), ' (одноразово).') : null,
+      p.upload && p.upload.url ? h('div', { class: 'card' }, '✅ Завантажено: ',
+        h('a', { href: '#', onclick: (e) => { e.preventDefault(); call('open:external', p.upload.url); }, text: p.upload.url }),
+        p.upload.note ? h('div', { class: 'hint', text: p.upload.note }) : null) : null,
+      h('div', { class: 'card' },
+        h('label', { class: 'f' }, 'Назва відео', h('input', { type: 'text', value: y.title, oninput: bind(y, 'title', updCount) }), titleCount),
+        h('label', { class: 'f', style: 'margin-top:10px' }, 'Опис', h('textarea', { rows: 9, value: y.description, oninput: bind(y, 'description') })),
+        h('div', { class: 'hint', text: 'До опису автоматично додаються: автори фото (Pexels), назва перекладу Біблії, ваш підпис з налаштувань' + (p.format === 'short' ? ' і #Shorts.' : '.') }),
+        h('label', { class: 'f', style: 'margin-top:10px' }, 'Теги (через кому)', h('input', { type: 'text', value: tagsStr, oninput: (e) => { y.tags = e.target.value.split(',').map((t) => t.trim()).filter(Boolean); touch(); } }))),
+      h('div', { class: 'card' },
+        h('div', { class: 'row' },
+          h('label', { class: 'f' }, 'Доступ', h('select', { onchange: bind(y, 'privacy') },
+            [['', `Як у налаштуваннях (${privName(st.youtubePrivacy)})`], ['private', 'Приватне'], ['unlisted', 'За посиланням'], ['public', 'Публічне']].map(([v, t]) => h('option', { value: v, text: t, selected: (y.privacy || '') === v })))),
+          h('label', { class: 'f' }, 'Запланувати публікацію (необов’язково)', h('input', { type: 'datetime-local', value: y.publishAt || '', oninput: bind(y, 'publishAt') }))),
+        h('label', { class: 'check', style: 'margin-top:12px' }, h('input', { type: 'checkbox', checked: y.madeForKids, onchange: bind(y, 'madeForKids') }), 'Відео створене для дітей (вимога YouTube / COPPA)')),
+      h('div', { class: 'row' },
+        h('button', { class: 'btn primary', disabled: running || !ready || !connected, onclick: upload, text: p.upload && p.upload.url ? '⬆ Завантажити ще раз (нове відео)' : '⬆ Завантажити на YouTube' }),
+        !ready ? h('span', { class: 'hint', text: 'Спершу зберіть відео на кроці 3.' }) : null));
+  }
+  function privName(v) { return { private: 'приватне', unlisted: 'за посиланням', public: 'публічне' }[v] || v; }
+
+  async function upload() {
+    const p = S.current;
+    if (p.upload && p.upload.url && !confirm('Це відео вже завантажено. Завантажити ще одну копію?')) return;
+    const r = await runJob('job:upload');
+    if (r && r.upload) toast('Завантажено на YouTube: ' + r.upload.url + (r.upload.note ? '\n' + r.upload.note : ''));
+  }
+
+  // ---------- налаштування ----------
+  function drawSettings() {
+    const st = S.settings;
+    const set = (patch) => saveSettings(patch);
+    const sel = (key, opts) => h('select', { onchange: (e) => set({ [key]: e.target.value }) }, opts.map(([v, t]) => h('option', { value: v, text: t, selected: String(st[key]) === String(v) })));
+    const txt = (key, ph, type) => h('input', { type: type || 'text', value: st[key] == null ? '' : st[key], placeholder: ph || '', onchange: (e) => set({ [key]: type === 'number' ? +e.target.value : e.target.value }) });
+    const chk = (key, label) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: st[key], onchange: (e) => set({ [key]: e.target.checked }) }), label);
+    const secret = (key, label, ph, link) => {
+      const inp = h('input', { type: 'password', placeholder: st['has_' + key] ? '•••••••• (збережено)' : ph });
+      return h('label', { class: 'f' }, label,
+        h('div', { class: 'keyrow' }, inp,
+          h('button', { class: 'btn small', onclick: async () => { if (!inp.value.trim()) return; await set({ [key]: inp.value.trim() }); toast('Збережено'); }, text: 'Зберегти' }),
+          st['has_' + key] ? h('button', { class: 'btn small ghost danger', onclick: () => set({ [key]: '' }), text: 'Видалити' }) : null),
+        link ? h('span', { class: 'hint' }, st['has_' + key] ? h('span', { class: 'ok', text: '✓ ключ є · ' }) : null,
+          h('a', { href: '#', onclick: (e) => { e.preventDefault(); call('open:external', link[1]); }, text: link[0] })) : null);
+    };
+    const pr = st.providers;
+    const voices = S.voices;
+    return h('div', {},
+      h('h1', { text: 'Налаштування' }),
+      h('p', { class: 'sub', text: 'Режим «Авто»: якщо є ключ AI-сервісу — використовується він, інакше безкоштовний варіант. Ключі зберігаються зашифровано на цьому комп’ютері.' }),
+
+      h('h2', { text: 'Що чим генерувати' }),
+      h('div', { class: 'card' }, h('div', { class: 'grid2' },
+        h('label', { class: 'f' }, `Сценарій (зараз: ${LABELS[pr.script]})`, sel('scriptProvider', [['auto', 'Авто'], ['claude', 'Claude (AI-переказ)'], ['bible', 'Текст Біблії (безкоштовно)']])),
+        h('label', { class: 'f' }, `Голос (зараз: ${LABELS[pr.tts]})`, sel('ttsProvider', [['auto', 'Авто'], ['openai', 'OpenAI TTS'], ['elevenlabs', 'ElevenLabs'], ['system', 'Системний голос (безкоштовно)'], ['piper', 'Piper (безкоштовно, офлайн)'], ['none', 'Без голосу (лише субтитри й музика)']])),
+        h('label', { class: 'f' }, `Картинки (зараз: ${LABELS[pr.images]})`, sel('imageProvider', [['auto', 'Авто'], ['openai', 'OpenAI Images (AI-ілюстрації)'], ['pexels', 'Pexels (безкоштовні фото)'], ['none', 'Лише власні / фон']])),
+        h('label', { class: 'f' }, 'Мова озвучки й тексту', sel('language', [['uk', 'Українська'], ['cs', 'Čeština'], ['en', 'English'], ['ru', 'Русский']])))),
+
+      h('h2', { text: 'Ключі AI-сервісів' }),
+      h('div', { class: 'card' }, h('div', { class: 'grid2' },
+        h('div', {}, secret('anthropicKey', 'Claude (Anthropic) — сценарії', 'sk-ant-…', ['Отримати ключ: platform.claude.com', 'https://platform.claude.com/settings/keys']),
+          st.has_anthropicKey ? h('button', { class: 'btn small', style: 'margin-top:6px', onclick: async () => { await call('claude:test'); toast('Ключ Claude працює ✓'); }, text: 'Перевірити ключ' }) : null),
+        secret('openaiKey', 'OpenAI — голос і картинки', 'sk-…', ['Отримати ключ: platform.openai.com', 'https://platform.openai.com/api-keys']),
+        secret('elevenlabsKey', 'ElevenLabs — найкращий голос (необов’язково)', 'xi-…', ['elevenlabs.io → API keys', 'https://elevenlabs.io/app/settings/api-keys']),
+        secret('pexelsKey', 'Pexels — безкоштовні фото', 'ключ Pexels', ['Безкоштовний ключ: pexels.com/api', 'https://www.pexels.com/api/'])),
+      h('p', { class: 'hint', text: 'Орієнтовна вартість 5-хвилинного відео з AI: сценарій ~$0.05–0.15, голос OpenAI ~$0.05, 8–10 картинок ~$0.35–0.5.' })),
+
+      h('h2', { text: 'Голос' }),
+      h('div', { class: 'card' }, h('div', { class: 'grid2' },
+        h('label', { class: 'f' }, 'Голос OpenAI', sel('openaiVoice', ['onyx', 'ash', 'ballad', 'sage', 'verse', 'coral', 'alloy', 'echo', 'fable', 'nova', 'shimmer'].map((v) => [v, v]))),
+        h('label', { class: 'f' }, 'Інструкція для голосу OpenAI', txt('ttsInstructions', 'Спокійний, теплий голос оповідача…')),
+        h('label', { class: 'f' }, 'ElevenLabs Voice ID', txt('elevenVoiceId', 'напр. pNInz6obpgDQGcFmaJgB')),
+        h('label', { class: 'f' }, 'Системний голос', voices
+          ? h('select', { onchange: (e) => set({ systemVoice: e.target.value }) }, h('option', { value: '', text: 'За замовчуванням' }),
+            voices.map((v) => h('option', { value: v.id, text: `${v.name} (${v.lang})`, selected: st.systemVoice === v.id })))
+          : h('button', { class: 'btn small', onclick: async () => { S.voices = await call('voices:list'); draw(); }, text: 'Показати голоси системи' })),
+        h('label', { class: 'f' }, 'Швидкість мовлення (системний голос)', txt('speechRate', '1', 'number')),
+        h('div', {},
+          h('label', { class: 'f' }, 'Piper: програма', h('div', { class: 'keyrow' }, txt('piperPath', 'шлях до piper'), h('button', { class: 'btn small', onclick: async () => { const f = await call('settings:pickFile', 'piper'); if (f) set({ piperPath: f }); }, text: '…' }))),
+          h('label', { class: 'f', style: 'margin-top:6px' }, 'Piper: модель голосу (.onnx)', h('div', { class: 'keyrow' }, txt('piperModel', 'uk_UA-…onnx'), h('button', { class: 'btn small', onclick: async () => { const f = await call('settings:pickFile', 'piperModel'); if (f) set({ piperModel: f }); }, text: '…' }))))),
+      h('p', { class: 'hint', text: 'Безкоштовні голоси: на macOS є український голос «Lesya» (Системні параметри → Доступність → Озвучений вміст → Керування голосами). На Windows український голос додається через Параметри → Час і мова → Мовлення. Piper — безкоштовний офлайн-синтезатор з українськими моделями (github.com/rhasspy/piper).' })),
+
+      h('h2', { text: 'Картинки' }),
+      h('div', { class: 'card' }, h('label', { class: 'f' }, 'Стиль ілюстрацій (додається до кожного опису)', txt('imageStyle'))),
+
+      h('h2', { text: 'Монтаж' }),
+      h('div', { class: 'card' }, h('div', { class: 'grid2' },
+        h('label', { class: 'f' }, 'Фонова музика', h('div', { class: 'keyrow' }, h('input', { type: 'text', value: st.musicPath, readonly: true, placeholder: 'не обрано' }),
+          h('button', { class: 'btn small', onclick: async () => { const f = await call('settings:pickFile', 'music'); if (f) set({ musicPath: f }); }, text: 'Обрати…' }),
+          st.musicPath ? h('button', { class: 'btn small ghost', onclick: () => set({ musicPath: '' }), text: '✕' }) : null)),
+        h('label', { class: 'f' }, `Гучність музики: ${Math.round(st.musicVolume * 100)}%`, h('input', { type: 'range', min: 0, max: 0.6, step: 0.01, value: st.musicVolume, onchange: (e) => set({ musicVolume: +e.target.value }) })),
+        h('label', { class: 'f' }, 'Назва каналу (заставка й водяний знак)', txt('channelName', 'напр. Церква Прага')),
+        h('label', { class: 'f' }, 'Текст фінальної заставки', txt('outroText')),
+        h('label', { class: 'f' }, 'Стиль субтитрів', sel('subtitleStyle', [['', 'Авто (плашка для 16:9, жирний для Shorts)'], ['box', 'Біла на темній плашці'], ['outline', 'Біла з обведенням'], ['bold', 'Жирна з обведенням']])),
+        h('div', { style: 'display:flex;flex-direction:column;gap:8px;justify-content:flex-end' },
+          chk('subtitles', 'Субтитри у відео'), chk('watermark', 'Водяний знак з назвою каналу'), chk('intro', 'Заставка з назвою на початку'), chk('outro', 'Фінальна заставка'))),
+      h('p', { class: 'hint', text: 'Музика автоматично стишується, коли говорить диктор. Використовуйте лише музику, на яку маєте права (напр., YouTube Audio Library).' })),
+
+      h('h2', { text: 'Переклади Біблії' }),
+      h('div', { class: 'card' },
+        S.bibles.length ? S.bibles.map((b) => h('div', { class: 'row', style: 'align-items:center;margin-bottom:6px' }, h('span', { style: 'flex:1', text: `${b.name} · ${b.count} віршів` }),
+          h('button', { class: 'btn small ghost danger', onclick: async () => { await call('bible:remove', b.id); S.bibles = await call('bible:list'); draw(); }, text: 'Видалити' })))
+          : h('p', { class: 'hint', text: 'Ще немає перекладів.' }),
+        h('button', { class: 'btn', onclick: importBible, text: '📖 Імпортувати переклад…' }),
+        h('p', { class: 'hint', text: 'Формати: JSON, Zefania XML, OSIS, USFM, TXT, CSV — ті ж, що й у Церква Проектор. Перевіряйте ліцензію перекладу: деякі переклади заборонено використовувати в публічних відео без дозволу.' })),
+
+      h('h2', { text: 'YouTube' }),
+      h('div', { class: 'card' },
+        h('div', { class: 'grid2' },
+          h('label', { class: 'f' }, 'OAuth Client ID', txt('youtubeClientId', '…apps.googleusercontent.com')),
+          secret('youtubeClientSecret', 'OAuth Client Secret', 'GOCSPX-…')),
+        h('div', { class: 'row', style: 'margin-top:12px;align-items:center' },
+          st.has_youtubeTokens
+            ? [h('span', { text: S.channel ? `✅ Підключено: ${S.channel.title}` : '✅ Підключено' }), h('button', { class: 'btn small ghost danger', onclick: async () => { await call('youtube:disconnect'); S.channel = null; await loadSettings(); draw(); }, text: 'Відключити' })]
+            : h('button', { class: 'btn primary', disabled: !st.youtubeClientId || !st.has_youtubeClientSecret, onclick: connectYoutube, text: 'Підключити YouTube' })),
+        h('div', { class: 'grid2', style: 'margin-top:12px' },
+          h('label', { class: 'f' }, 'Доступ за замовчуванням', sel('youtubePrivacy', [['private', 'Приватне (рекомендовано: перевірити й опублікувати вручну)'], ['unlisted', 'За посиланням'], ['public', 'Публічне']])),
+          h('label', { class: 'f' }, 'Категорія', sel('youtubeCategory', [['22', 'Люди та блоги'], ['27', 'Освіта'], ['29', 'Некомерційні організації'], ['24', 'Розваги'], ['1', 'Фільми й анімація']])),
+          h('label', { class: 'f' }, 'Підпис під кожним описом', h('textarea', { rows: 3, value: st.descriptionFooter, placeholder: 'Напр.: Наша церква: … · Пожертви: …', onchange: (e) => set({ descriptionFooter: e.target.value }) })),
+          h('div', { style: 'display:flex;align-items:flex-end' }, chk('youtubeSynthetic', 'Позначати відео з AI-картинками/голосом як «змінений або синтетичний вміст»'))),
+        h('details', { style: 'margin-top:12px' }, h('summary', { class: 'hint', text: 'Як отримати Client ID і Secret (одноразово, ~10 хвилин)' }),
+          h('ol', { class: 'hint' },
+            h('li', {}, 'Відкрийте console.cloud.google.com і створіть проєкт.'),
+            h('li', {}, 'APIs & Services → Library → увімкніть «YouTube Data API v3».'),
+            h('li', {}, 'OAuth consent screen: тип External, додайте свою пошту в Test users (або опублікуйте застосунок).'),
+            h('li', {}, 'Credentials → Create credentials → OAuth client ID → тип «Desktop app».'),
+            h('li', {}, 'Скопіюйте Client ID і Client Secret сюди й натисніть «Підключити YouTube».'),
+            h('li', {}, 'Обкладинки встановлюються лише на підтвердженому каналі (youtube.com/verify).')))),
+      h('p', { class: 'hint', style: 'margin-top:30px', text: `Версія ${S.info.version} · сценарії: ${S.info.models.script}` }));
+  }
+
+  async function saveSettings(patch) {
+    S.settings = await call('settings:set', patch);
+    drawEngines();
+    draw();
+  }
+  async function importBible() {
+    const r = await call('bible:import');
+    if (!r) return;
+    S.bibles = await call('bible:list');
+    toast('Імпортовано: ' + r.map((b) => `${b.name} (${b.count} віршів)`).join(', '));
+    draw();
+  }
+  async function connectYoutube() {
+    toast('Відкрито браузер — увійдіть у Google і дозвольте доступ.');
+    try {
+      S.channel = await api.call('youtube:connect');
+      toast('YouTube підключено' + (S.channel ? ': ' + S.channel.title : ''));
+    } catch (e) { toast(e.message, true); }
+    await loadSettings();
+    draw();
+  }
+
+  // ---------- малювання ----------
+  function draw() {
+    const scroll = $main.scrollTop;
+    let view;
+    if (S.page === 'settings') view = drawSettings();
+    else if (S.page === 'project' && S.current) view = drawProject();
+    else view = drawHome();
+    $main.replaceChildren(view);
+    $main.scrollTop = scroll;
+    drawJobBar();
+  }
+
+  async function loadSettings() {
+    S.settings = await call('settings:get');
+    drawEngines();
+  }
+
+  (async function init() {
+    S.info = await call('app:info');
+    await loadSettings();
+    S.bibles = await call('bible:list');
+    for (const id of await call('job:running')) S.running.add(id);
+    await refreshList();
+    go('home');
+    if (S.settings.has_youtubeTokens) api.call('youtube:channel').then((c) => { S.channel = c; if (S.page === 'settings') draw(); }).catch(() => {});
+  })();
+})();

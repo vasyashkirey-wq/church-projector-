@@ -1,0 +1,457 @@
+// Біблійна Відеостудія — головний процес Electron.
+const { app, BrowserWindow, ipcMain, dialog, shell, safeStorage } = require('electron');
+const path = require('path');
+const fs = require('fs');
+const { pathToFileURL } = require('url');
+
+const { Settings, Projects, newSceneId } = require('./lib/store');
+const { BibleStore } = require('./lib/bible');
+const script = require('./lib/script');
+const tts = require('./lib/tts');
+const images = require('./lib/images');
+const render = require('./lib/render');
+const youtube = require('./lib/youtube');
+const { imageDataUrl } = require('./lib/dataurl');
+
+let win;
+let gfxWin;
+let settings;
+let projects;
+let bibles;
+const jobs = new Map(); // projectId → AbortController
+
+// ---------- Вікна ----------
+
+function createWindow() {
+  win = new BrowserWindow({
+    width: 1360,
+    height: 900,
+    minWidth: 1000,
+    minHeight: 680,
+    backgroundColor: '#15110d',
+    title: 'Біблійна Відеостудія',
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
+  });
+  win.setMenuBarVisibility(false);
+  win.loadFile(path.join(__dirname, 'src', 'index.html'));
+  // Зовнішні посилання — у браузер, не в програму
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https:\/\//.test(url)) shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  win.webContents.on('will-navigate', (e) => e.preventDefault());
+}
+
+async function graphicsWindow() {
+  if (gfxWin && !gfxWin.isDestroyed()) return gfxWin;
+  gfxWin = new BrowserWindow({ show: false, width: 400, height: 300, webPreferences: { contextIsolation: true, sandbox: true, offscreen: false, backgroundThrottling: false } });
+  await gfxWin.loadFile(path.join(__dirname, 'src', 'graphics.html'));
+  return gfxWin;
+}
+
+async function graphics(fn, opts) {
+  const w = await graphicsWindow();
+  return w.webContents.executeJavaScript(`window.G[${JSON.stringify(fn)}](${JSON.stringify(opts)})`);
+}
+
+// ---------- Допоміжне ----------
+
+function send(channel, payload) {
+  if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
+}
+
+function progress(projectId, kind, pct, msg) {
+  send('job:progress', { projectId, kind, pct, msg });
+}
+
+function keys() {
+  return {
+    anthropic: settings.secret('anthropicKey'),
+    openai: settings.secret('openaiKey'),
+    eleven: settings.secret('elevenlabsKey'),
+    pexels: settings.secret('pexelsKey'),
+  };
+}
+
+/** Яким сервісом реально користуватися (режим «Авто» = AI, якщо є ключ, інакше безкоштовний). */
+function providers() {
+  const k = keys();
+  const s = settings.data;
+  let scriptP = s.scriptProvider;
+  if (scriptP === 'auto') scriptP = k.anthropic ? 'claude' : 'bible';
+  let ttsP = s.ttsProvider;
+  if (ttsP === 'auto') ttsP = k.openai ? 'openai' : k.eleven ? 'elevenlabs' : (s.piperPath && s.piperModel) ? 'piper' : 'system';
+  let imgP = s.imageProvider;
+  if (imgP === 'auto') imgP = k.openai ? 'openai' : k.pexels ? 'pexels' : 'none';
+  return { script: scriptP, tts: ttsP, images: imgP };
+}
+
+function projectDir(id) { return projects.pathOf(id); }
+
+function insideProject(id, file) {
+  return file && path.resolve(file).startsWith(path.resolve(projectDir(id)) + path.sep);
+}
+
+function removeAsset(id, file) {
+  if (insideProject(id, file)) fs.rmSync(file, { force: true });
+}
+
+async function pool(items, limit, fn) {
+  const results = [];
+  let i = 0;
+  const errors = [];
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (i < items.length) {
+      const idx = i++;
+      try { results[idx] = await fn(items[idx], idx); } catch (e) { errors.push(e); }
+    }
+  });
+  await Promise.all(workers);
+  if (errors.length) throw errors[0];
+  return results;
+}
+
+function startJob(id) {
+  if (jobs.has(id)) throw new Error('Для цього проєкту вже щось виконується. Дочекайтеся або скасуйте.');
+  const ac = new AbortController();
+  jobs.set(id, ac);
+  return ac;
+}
+
+async function withJob(id, fn) {
+  const ac = startJob(id);
+  try { return await fn(ac.signal); } finally { jobs.delete(id); }
+}
+
+// ---------- Кроки генерації ----------
+
+async function stepScript(id, signal) {
+  const p = projects.get(id);
+  const prov = providers().script;
+  progress(id, 'script', 5, prov === 'claude' ? 'Claude пише сценарій…' : 'Складаю сцени з тексту Біблії…');
+
+  let bibleText = p.bibleText;
+  let verses = null;
+  if (p.bibleId && p.reference) {
+    try {
+      const pass = bibles.passage(p.bibleId, p.reference);
+      verses = pass.verses;
+      if (!bibleText) bibleText = pass.text;
+    } catch (e) {
+      if (prov === 'bible' && !bibleText) throw e;
+    }
+  }
+  let res;
+  if (prov === 'claude') {
+    res = await script.generateWithClaude({
+      apiKey: keys().anthropic, topic: p.topic || p.title, reference: p.reference, bibleText,
+      audience: p.audience, format: p.format, length: p.length, language: settings.get('language'), extra: p.extra,
+    });
+  } else {
+    res = script.generateFromBible({ topic: p.topic || p.title, reference: p.reference, verses: p.bibleText ? null : verses, bibleText, format: p.format });
+  }
+  if (signal.aborted) throw new Error('Скасовано');
+  // Старі файли сцен прибираємо
+  for (const s of p.scenes) { removeAsset(id, s.audio); removeAsset(id, s.image); }
+  const q = projects.get(id);
+  q.title = q.title || res.title;
+  q.scenes = res.scenes.map((s) => ({ id: newSceneId(), narration: s.narration, imagePrompt: s.imagePrompt, imageQuery: s.imageQuery, image: null, audio: null, audioText: null }));
+  q.youtube = { ...q.youtube, title: res.youtube.title, description: res.youtube.description, tags: res.youtube.tags };
+  q.thumbnailText = res.thumbnailText;
+  q.scriptBy = prov;
+  q.render = null;
+  projects.save(q);
+  progress(id, 'script', 100, 'Сценарій готовий');
+  return q;
+}
+
+async function voiceScene(id, sceneId, signal) {
+  const prov = providers().tts;
+  const s0 = projects.get(id).scenes.find((s) => s.id === sceneId);
+  if (!s0) throw new Error('Сцену не знайдено.');
+  const text = s0.narration.trim();
+  if (!text) throw new Error('Порожній текст сцени.');
+  const k = keys();
+  const file = await tts.synthesize(prov, text, path.join(projectDir(id), 'audio', `${sceneId}-${Date.now().toString(36)}`), {
+    apiKey: prov === 'openai' ? k.openai : k.eleven, voice: prov === 'system' ? settings.get('systemVoice') : settings.get('openaiVoice'),
+    instructions: settings.get('ttsInstructions'), voiceId: settings.get('elevenVoiceId'), rate: settings.get('speechRate'),
+    piperPath: settings.get('piperPath'), piperModel: settings.get('piperModel'),
+  });
+  if (signal && signal.aborted) { fs.rmSync(file, { force: true }); throw new Error('Скасовано'); }
+  const p = projects.get(id);
+  const s = p.scenes.find((x) => x.id === sceneId);
+  if (!s) { fs.rmSync(file, { force: true }); return p; }
+  removeAsset(id, s.audio);
+  s.audio = file;
+  s.audioText = text;
+  s.voice = prov;
+  projects.save(p);
+  return p;
+}
+
+async function stepVoice(id, signal, onlyMissing = true) {
+  const p = projects.get(id);
+  const todo = p.scenes.filter((s) => !onlyMissing || !s.audio || !fs.existsSync(s.audio) || s.audioText !== s.narration.trim());
+  if (!todo.length) return p;
+  const prov = providers().tts;
+  let done = 0;
+  progress(id, 'voice', 1, `Озвучка 0 з ${todo.length}…`);
+  await pool(todo, prov === 'openai' || prov === 'elevenlabs' ? 3 : 1, async (s) => {
+    if (signal.aborted) throw new Error('Скасовано');
+    await voiceScene(id, s.id, signal);
+    done++;
+    progress(id, 'voice', (100 * done) / todo.length, `Озвучка ${done} з ${todo.length}…`);
+  });
+  return projects.get(id);
+}
+
+async function imageScene(id, sceneId, signal) {
+  const prov = providers().images;
+  if (prov === 'none') throw new Error('Не налаштовано джерело картинок. Додайте ключ OpenAI або Pexels у налаштуваннях, або оберіть власну картинку.');
+  const p0 = projects.get(id);
+  const s0 = p0.scenes.find((s) => s.id === sceneId);
+  if (!s0) throw new Error('Сцену не знайдено.');
+  const k = keys();
+  const pick = (s0.imagePick || 0) + (s0.image ? 1 : 0);
+  const r = await images.generate(prov, s0, path.join(projectDir(id), 'images', `${sceneId}-${Date.now().toString(36)}`), {
+    apiKey: prov === 'openai' ? k.openai : k.pexels, portrait: p0.format === 'short', style: settings.get('imageStyle'), pick,
+  });
+  if (signal && signal.aborted) { fs.rmSync(r.file, { force: true }); throw new Error('Скасовано'); }
+  const p = projects.get(id);
+  const s = p.scenes.find((x) => x.id === sceneId);
+  if (!s) { fs.rmSync(r.file, { force: true }); return p; }
+  removeAsset(id, s.image);
+  s.image = r.file;
+  s.imageSource = prov;
+  s.imageCredit = r.credit || '';
+  s.imagePick = pick;
+  projects.save(p);
+  return p;
+}
+
+async function stepImages(id, signal, onlyMissing = true) {
+  if (providers().images === 'none') return projects.get(id);
+  const p = projects.get(id);
+  const todo = p.scenes.filter((s) => !onlyMissing || !s.image || !fs.existsSync(s.image));
+  if (!todo.length) return p;
+  let done = 0;
+  progress(id, 'images', 1, `Картинки 0 з ${todo.length}…`);
+  await pool(todo, 3, async (s) => {
+    if (signal.aborted) throw new Error('Скасовано');
+    await imageScene(id, s.id, signal);
+    done++;
+    progress(id, 'images', (100 * done) / todo.length, `Картинки ${done} з ${todo.length}…`);
+  });
+  return projects.get(id);
+}
+
+async function stepRender(id, signal) {
+  await stepVoice(id, signal, true);
+  const p = projects.get(id);
+  const res = await render.renderProject({
+    project: p, dir: projectDir(id), settings: settings.data, graphics, toImageUrl: imageDataUrl, signal,
+    onProgress: (pct, msg) => progress(id, 'render', pct, msg),
+  });
+  const q = projects.get(id);
+  q.render = { ...res, at: Date.now() };
+  projects.save(q);
+  return q;
+}
+
+function youtubeClient() {
+  const tokens = settings.secret('youtubeTokens');
+  return new youtube.YouTubeClient({
+    clientId: settings.get('youtubeClientId'),
+    clientSecret: settings.secret('youtubeClientSecret'),
+    tokens: tokens ? JSON.parse(tokens) : null,
+    saveTokens: (t) => settings.update({ youtubeTokens: JSON.stringify(t) }),
+  });
+}
+
+function buildDescription(p) {
+  const parts = [p.youtube.description || ''];
+  const credits = [...new Set(p.scenes.map((s) => s.imageCredit).filter(Boolean))];
+  if (credits.length) parts.push(credits.join('\n'));
+  if (p.bibleId) {
+    const b = bibles.list().find((x) => x.id === p.bibleId);
+    if (b) parts.push('Текст Біблії: ' + b.name);
+  }
+  if (settings.get('descriptionFooter')) parts.push(settings.get('descriptionFooter'));
+  let d = parts.filter(Boolean).join('\n\n');
+  if (p.format === 'short' && !/#shorts/i.test(d)) d += '\n\n#Shorts';
+  return d;
+}
+
+async function stepUpload(id, signal) {
+  const p = projects.get(id);
+  if (!p.render || !p.render.video || !fs.existsSync(p.render.video)) throw new Error('Спершу зробіть рендер відео.');
+  const yt = youtubeClient();
+  progress(id, 'upload', 0, 'Завантаження на YouTube…');
+  const usedAI = p.scenes.some((s) => s.imageSource === 'openai') || p.scenes.some((s) => s.voice === 'openai' || s.voice === 'elevenlabs');
+  const res = await yt.upload(p.render.video, {
+    title: p.youtube.title || p.title,
+    description: buildDescription(p),
+    tags: p.youtube.tags,
+    categoryId: settings.get('youtubeCategory'),
+    privacy: p.youtube.privacy || settings.get('youtubePrivacy'),
+    publishAt: p.youtube.publishAt || null,
+    madeForKids: !!p.youtube.madeForKids,
+    synthetic: usedAI && settings.get('youtubeSynthetic') !== false,
+    language: settings.get('language'),
+  }, { signal, onProgress: (f) => progress(id, 'upload', f * 97, `Завантаження на YouTube… ${Math.round(f * 100)}%`) });
+  let thumbNote = '';
+  if (p.render.thumbnail && fs.existsSync(p.render.thumbnail) && p.format !== 'short') {
+    try { await yt.setThumbnail(res.id, p.render.thumbnail); } catch (e) { thumbNote = 'Обкладинку не встановлено: ' + e.message; }
+  }
+  const q = projects.get(id);
+  q.upload = { ...res, at: Date.now(), note: thumbNote };
+  projects.save(q);
+  progress(id, 'upload', 100, 'Опубліковано');
+  return q;
+}
+
+// ---------- IPC ----------
+
+function handle(name, fn) {
+  ipcMain.handle(name, async (e, ...args) => {
+    try { return { ok: true, data: await fn(...args) }; } catch (err) {
+      console.error(name, err);
+      return { ok: false, error: err && err.message ? err.message : String(err) };
+    }
+  });
+}
+
+function registerIpc() {
+  handle('app:info', () => ({ version: app.getVersion(), platform: process.platform, providers: providers(), models: { script: script.MODEL } }));
+  handle('settings:get', () => ({ ...settings.public(), providers: providers() }));
+  handle('settings:set', (patch) => { settings.update(patch); return { ...settings.public(), providers: providers() }; });
+  handle('settings:pickFile', async (kind) => {
+    const filters = {
+      music: [{ name: 'Аудіо', extensions: ['mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac'] }],
+      piper: [{ name: 'Програма', extensions: process.platform === 'win32' ? ['exe'] : ['*'] }],
+      piperModel: [{ name: 'Модель Piper', extensions: ['onnx'] }],
+    }[kind] || [];
+    const r = await dialog.showOpenDialog(win, { properties: ['openFile'], filters });
+    return r.canceled ? null : r.filePaths[0];
+  });
+  handle('voices:list', () => tts.listSystemVoices());
+  handle('claude:test', () => script.testClaudeKey(keys().anthropic));
+
+  handle('bible:list', () => bibles.list());
+  handle('bible:import', async () => {
+    const r = await dialog.showOpenDialog(win, { properties: ['openFile', 'multiSelections'], filters: [{ name: 'Біблія', extensions: ['json', 'xml', 'osis', 'usfm', 'sfm', 'txt', 'csv', 'tsv', 'xmm'] }] });
+    if (r.canceled) return null;
+    return r.filePaths.map((f) => bibles.importFile(f));
+  });
+  handle('bible:remove', (id) => bibles.remove(id));
+  handle('bible:passage', (id, ref) => bibles.passage(id, ref));
+
+  handle('project:list', () => projects.list());
+  handle('project:create', (init) => projects.create({ bibleId: (bibles.list()[0] || {}).id || '', ...init }));
+  handle('project:get', (id) => projects.get(id));
+  handle('project:save', (p) => {
+    const cur = projects.get(p.id);
+    // Шляхи до файлів змінює лише головний процес
+    const keep = Object.fromEntries(cur.scenes.map((s) => [s.id, s]));
+    p.scenes = (p.scenes || []).map((s) => {
+      const k = keep[s.id] || {};
+      return { ...s, id: s.id || newSceneId(), image: k.image || null, audio: k.audio || null, audioText: k.audioText || null, imageSource: k.imageSource, imageCredit: k.imageCredit, imagePick: k.imagePick, voice: k.voice };
+    });
+    for (const s of cur.scenes) if (!p.scenes.find((x) => x.id === s.id)) { removeAsset(p.id, s.image); removeAsset(p.id, s.audio); }
+    p.render = cur.render; p.upload = cur.upload;
+    return projects.save(p);
+  });
+  handle('project:delete', (id) => projects.remove(id));
+  handle('project:makeShort', async (id) => {
+    const src = projects.get(id);
+    const short = projects.create({
+      title: src.title, topic: src.topic, reference: src.reference, bibleId: src.bibleId, bibleText: src.bibleText,
+      audience: src.audience, extra: src.extra, format: 'short', length: 'short',
+    });
+    return short;
+  });
+  handle('project:openFolder', (id) => shell.openPath(projectDir(id)));
+  handle('file:show', (id, f) => { if (insideProject(id, f)) shell.showItemInFolder(f); });
+  handle('file:url', (f) => pathToFileURL(f).href);
+
+  handle('scene:new', () => ({ id: newSceneId(), narration: '', imagePrompt: '', imageQuery: '', image: null, audio: null }));
+  handle('scene:pickImage', async (id, sceneId) => {
+    const r = await dialog.showOpenDialog(win, { properties: ['openFile'], filters: [{ name: 'Картинки', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'] }] });
+    if (r.canceled) return projects.get(id);
+    const dir = path.join(projectDir(id), 'images');
+    fs.mkdirSync(dir, { recursive: true });
+    const dest = path.join(dir, `${sceneId}-own-${Date.now().toString(36)}${path.extname(r.filePaths[0]).toLowerCase()}`);
+    fs.copyFileSync(r.filePaths[0], dest);
+    const p = projects.get(id);
+    const s = p.scenes.find((x) => x.id === sceneId);
+    if (!s) { fs.rmSync(dest, { force: true }); return p; }
+    removeAsset(id, s.image);
+    Object.assign(s, { image: dest, imageSource: 'own', imageCredit: '' });
+    return projects.save(p);
+  });
+  handle('scene:clearImage', (id, sceneId) => {
+    const p = projects.get(id);
+    const s = p.scenes.find((x) => x.id === sceneId);
+    if (s) { removeAsset(id, s.image); s.image = null; s.imageSource = null; s.imageCredit = ''; }
+    return projects.save(p);
+  });
+  handle('scene:image', (id, sceneId) => imageScene(id, sceneId));
+  handle('scene:voice', (id, sceneId) => voiceScene(id, sceneId));
+
+  handle('job:script', (id) => withJob(id, (sig) => stepScript(id, sig)));
+  handle('job:images', (id, all) => withJob(id, (sig) => stepImages(id, sig, !all)));
+  handle('job:voice', (id, all) => withJob(id, (sig) => stepVoice(id, sig, !all)));
+  handle('job:render', (id) => withJob(id, (sig) => stepRender(id, sig)));
+  handle('job:thumbnail', async (id) => {
+    const p = projects.get(id);
+    const thumbnail = await render.renderThumbnail({ project: p, dir: projectDir(id), graphics, toImageUrl: imageDataUrl });
+    const q = projects.get(id);
+    q.render = { ...(q.render || {}), thumbnail, thumbAt: Date.now() };
+    return projects.save(q);
+  });
+  handle('job:all', (id, opts) => withJob(id, async (sig) => {
+    const p = projects.get(id);
+    if (!p.scenes.length || (opts && opts.rescript)) await stepScript(id, sig);
+    await stepImages(id, sig, true);
+    await stepVoice(id, sig, true);
+    await stepRender(id, sig);
+    if (opts && opts.upload) await stepUpload(id, sig);
+    return projects.get(id);
+  }));
+  handle('job:upload', (id) => withJob(id, (sig) => stepUpload(id, sig)));
+  handle('job:cancel', (id) => { const j = jobs.get(id); if (j) j.abort(); return !!j; });
+  handle('job:running', () => [...jobs.keys()]);
+
+  handle('youtube:connect', async () => {
+    const tokens = await youtube.authorize({
+      clientId: settings.get('youtubeClientId'), clientSecret: settings.secret('youtubeClientSecret'), openBrowser: (u) => shell.openExternal(u),
+    });
+    if (!tokens.refresh_token) throw new Error('Google не видав постійний доступ. Відкличте доступ програми в акаунті Google і спробуйте знову.');
+    settings.update({ youtubeTokens: JSON.stringify(tokens) });
+    return youtubeClient().channel();
+  });
+  handle('youtube:channel', async () => (settings.secret('youtubeTokens') ? youtubeClient().channel() : null));
+  handle('youtube:disconnect', () => { settings.update({ youtubeTokens: '' }); return true; });
+  handle('open:external', (url) => { if (/^https:\/\//.test(url)) shell.openExternal(url); });
+}
+
+// ---------- Старт ----------
+
+app.whenReady().then(() => {
+  const ud = app.getPath('userData');
+  settings = new Settings(path.join(ud, 'settings.json'), {
+    available: () => safeStorage.isEncryptionAvailable(),
+    encrypt: (s) => safeStorage.encryptString(s),
+    decrypt: (b) => safeStorage.decryptString(b),
+  });
+  projects = new Projects(path.join(ud, 'projects'));
+  bibles = new BibleStore(path.join(ud, 'bibles'));
+  registerIpc();
+  createWindow();
+  app.on('activate', () => { if (BrowserWindow.getAllWindows().filter((w) => w !== gfxWin).length === 0) createWindow(); });
+});
+
+app.on('window-all-closed', () => {
+  for (const j of jobs.values()) j.abort();
+  app.quit();
+});

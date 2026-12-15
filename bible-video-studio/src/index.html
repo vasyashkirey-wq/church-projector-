@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' file: data:; media-src 'self' file:; script-src 'self'; style-src 'self' 'unsafe-inline'">
+<title>Біблійна Відеостудія</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="logo">✝</span> Біблійна Відеостудія</div>
+  <div class="engines" id="engines"></div>
+  <nav>
+    <button class="nav" data-page="home">Проєкти</button>
+    <button class="nav" data-page="settings">⚙ Налаштування</button>
+  </nav>
+</header>
+
+<div class="layout">
+  <aside class="side">
+    <button class="btn primary wide" id="newLong">＋ Нове відео 16:9</button>
+    <button class="btn wide" id="newShort">＋ Новий Shorts 9:16</button>
+    <div class="list" id="projectList"></div>
+  </aside>
+  <main id="main"></main>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script src="app.js"></script>
+</body>
+</html>
