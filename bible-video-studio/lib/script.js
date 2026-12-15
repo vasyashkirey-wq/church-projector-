@@ -87,7 +87,7 @@ function targetFor(format, length) {
 }
 
 /** Claude пише сценарій. Повертає { title, scenes:[{narration, imagePrompt, imageQuery}], youtube, thumbnailText }. */
-async function generateWithClaude({ apiKey, topic, reference, bibleText, audience, format, length, language, extra, host, commentary, commentaryName }) {
+async function generateWithClaude({ apiKey, topic, reference, bibleText, audience, format, length, language, extra, host, commentary, commentaryName, tone }) {
   const client = new Anthropic({ apiKey });
   const t = targetFor(format, length);
   const lang = language === 'cs' ? 'Czech' : language === 'en' ? 'English' : language === 'ru' ? 'Russian' : 'Ukrainian';
@@ -97,6 +97,7 @@ async function generateWithClaude({ apiKey, topic, reference, bibleText, audienc
     bibleText ? `Bible text of the passage (use it as the source; quote key lines from it verbatim):\n"""\n${bibleText}\n"""` : '',
     host ? `Host character: ${host.name} — ${host.traits}. Use the host for the intro, the ending and the interesting facts.` : 'No host character in this video: use only narrator and god lines.',
     commentary ? `Commentary for the interesting facts${commentaryName ? ' (' + commentaryName + ')' : ''}:\n"""\n${commentary}\n"""` : '',
+    tone || '',
     `Narration language: ${lang}.`,
     `Audience: ${AUDIENCE[audience] || AUDIENCE.family}.`,
     `Length: ${t.words} words of narration in total, ${t.scenes} scenes. ${t.note}`,

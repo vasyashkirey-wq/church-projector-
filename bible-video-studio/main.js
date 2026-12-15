@@ -14,6 +14,7 @@ const youtube = require('./lib/youtube');
 const { imageDataUrl } = require('./lib/dataurl');
 const speech = require('./lib/speech');
 const voice = require('./lib/voice');
+const { IMAGE_STYLES, TONES } = require('./lib/styles');
 
 let win;
 let gfxWin;
@@ -152,7 +153,7 @@ async function stepScript(id, signal) {
     res = await script.generateWithClaude({
       apiKey: keys().anthropic, topic: p.topic || p.title, reference: p.reference, bibleText,
       audience: p.audience, format: p.format, length: p.length, language: settings.get('language'), extra: p.extra,
-      host: hostOf(p), commentary: p.commentary, commentaryName: p.commentaryName,
+      host: hostOf(p), commentary: p.commentary, commentaryName: p.commentaryName, tone: (TONES[p.tone] || TONES.classic).prompt,
     });
   } else {
     res = script.generateFromBible({ topic: p.topic || p.title, reference: p.reference, verses: p.bibleText ? null : verses, bibleText, format: p.format });
@@ -248,7 +249,7 @@ async function imageScene(id, sceneId, signal) {
   }
   if (!prompt) throw new Error('Опишіть, що має бути на картинці (поле «Кадр» або «Опис картинки»).');
   const r = await images.generate(prov, { ...s0, imagePrompt: prompt }, path.join(projectDir(id), 'images', `${sceneId}-${Date.now().toString(36)}`), {
-    apiKey: prov === 'openai' ? k.openai : k.pexels, portrait: p0.format === 'short', style: settings.get('imageStyle'), pick, refs,
+    apiKey: prov === 'openai' ? k.openai : k.pexels, portrait: p0.format === 'short', style: (IMAGE_STYLES[p0.imageStyle] || {}).prompt || settings.get('imageStyle'), pick, refs,
   });
   if (signal && signal.aborted) { fs.rmSync(r.file, { force: true }); throw new Error('Скасовано'); }
   const p = projects.get(id);
@@ -356,7 +357,9 @@ function handle(name, fn) {
 }
 
 function registerIpc() {
-  handle('app:info', () => ({ version: app.getVersion(), platform: process.platform, providers: providers(), models: { script: script.MODEL } }));
+  handle('app:info', () => ({ version: app.getVersion(), platform: process.platform, providers: providers(), models: { script: script.MODEL },
+    imageStyles: Object.fromEntries(Object.entries(IMAGE_STYLES).map(([k, v]) => [k, { name: v.name, prompt: v.prompt }])),
+    tones: Object.fromEntries(Object.entries(TONES).map(([k, v]) => [k, v.name])) }));
   handle('settings:get', () => ({ ...settings.public(), providers: providers() }));
   handle('settings:set', (patch) => { settings.update(patch); return { ...settings.public(), providers: providers() }; });
   handle('settings:pickFile', async (kind) => {
@@ -401,7 +404,7 @@ function registerIpc() {
     const short = projects.create({
       title: src.title, topic: src.topic, reference: src.reference, bibleId: src.bibleId, bibleText: src.bibleText,
       audience: src.audience, extra: src.extra, format: 'short', length: 'short',
-      hostId: src.hostId, commentary: src.commentary, commentaryName: src.commentaryName,
+      hostId: src.hostId, commentary: src.commentary, commentaryName: src.commentaryName, imageStyle: src.imageStyle, tone: src.tone,
     });
     return short;
   });

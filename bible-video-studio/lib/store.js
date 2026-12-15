@@ -125,7 +125,7 @@ class Projects {
     const id = Date.now().toString(36) + '-' + crypto.randomBytes(3).toString('hex');
     const p = {
       id, title: '', topic: '', reference: '', bibleId: '', bibleText: '', audience: 'family', format: 'long', length: 'medium', extra: '',
-      hostId: '', commentary: '', commentaryName: '',
+      hostId: '', commentary: '', commentaryName: '', imageStyle: '', tone: 'classic',
       scenes: [], youtube: { title: '', description: '', tags: [], privacy: '', publishAt: '', madeForKids: false },
       thumbnailText: '', created: Date.now(), ...init,
     };

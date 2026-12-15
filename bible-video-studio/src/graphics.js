@@ -85,7 +85,8 @@
     const st = style || 'box';
     const maxW = W * (vertical ? 0.84 : 0.78);
     const base = vertical ? Math.round(W * 0.068) : Math.round(H * 0.052);
-    const { size, lines } = fit(ctx, text, `${vertical ? 800 : 600} {s}px ${SANS}`, base, Math.round(base * 0.6), maxW, vertical ? 4 : 2);
+    const weight = st === 'clean' ? 500 : vertical ? 800 : 600;
+    const { size, lines } = fit(ctx, text, `${weight} {s}px ${SANS}`, base, Math.round(base * 0.6), maxW, vertical ? 4 : 2);
     const lh = size * 1.25;
     const blockH = lines.length * lh;
     // Shorts: вище за низ кадру, бо низ і правий бік закриває інтерфейс YouTube
@@ -102,7 +103,8 @@
     lines.forEach((l, i) => {
       const y = cy - blockH / 2 + lh * (i + 0.5);
       ctx.lineJoin = 'round';
-      if (st !== 'box') { ctx.lineWidth = size * 0.16; ctx.strokeStyle = 'rgba(0,0,0,0.85)'; ctx.strokeText(l, W / 2, y); }
+      if (st === 'clean') { ctx.shadowColor = 'rgba(0,0,0,0.85)'; ctx.shadowBlur = size * 0.35; ctx.shadowOffsetY = size * 0.04; }
+      else if (st !== 'box') { ctx.lineWidth = size * 0.16; ctx.strokeStyle = 'rgba(0,0,0,0.85)'; ctx.strokeText(l, W / 2, y); }
       // Колір за мовцем: ведучий — золотий, Бог — кремовий, оповідач — білий
       ctx.fillStyle = speaker === 'host' ? '#F2C14E' : speaker === 'god' ? '#FFF1D0' : (vertical && st === 'bold' ? '#ffe9a8' : '#ffffff');
       ctx.fillText(l, W / 2, y);
