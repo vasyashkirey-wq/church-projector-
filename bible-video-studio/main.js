@@ -83,7 +83,8 @@ function providers() {
   let scriptP = s.scriptProvider;
   if (scriptP === 'auto') scriptP = k.anthropic ? 'claude' : 'bible';
   let ttsP = s.ttsProvider;
-  if (ttsP === 'auto') ttsP = k.openai ? 'openai' : k.eleven ? 'elevenlabs' : (s.piperPath && s.piperModel) ? 'piper' : 'system';
+  // Обраний голос VoiceStudio — явний вибір користувача, тому він має перевагу в «Авто».
+  if (ttsP === 'auto') ttsP = s.vsVoice ? 'voicestudio' : k.openai ? 'openai' : k.eleven ? 'elevenlabs' : (s.piperPath && s.piperModel) ? 'piper' : 'system';
   let imgP = s.imageProvider;
   if (imgP === 'auto') imgP = k.openai ? 'openai' : k.pexels ? 'pexels' : 'none';
   return { script: scriptP, tts: ttsP, images: imgP };
@@ -183,6 +184,7 @@ function voiceOpts(prov, speaker) {
   const o = { rate: settings.get('speechRate') };
   if (prov === 'openai') Object.assign(o, { apiKey: k.openai, voice: g('openaiVoice'), instructions: g('ttsInstructions') });
   else if (prov === 'elevenlabs') Object.assign(o, { apiKey: k.eleven, voiceId: g('elevenVoiceId') });
+  else if (prov === 'voicestudio') Object.assign(o, { url: settings.get('voicestudioUrl'), apiKey: settings.secret('voicestudioKey'), voiceId: g('vsVoice') || 'default', language: settings.get('language') || 'uk' });
   else if (prov === 'system') Object.assign(o, { voice: g('systemVoice') });
   else if (prov === 'piper') Object.assign(o, { piperPath: settings.get('piperPath'), piperModel: g('piperModel') });
   return o;
@@ -322,7 +324,7 @@ async function stepUpload(id, signal) {
   if (!p.render || !p.render.video || !fs.existsSync(p.render.video)) throw new Error('Спершу зробіть рендер відео.');
   const yt = youtubeClient();
   progress(id, 'upload', 0, 'Завантаження на YouTube…');
-  const usedAI = p.scenes.some((s) => s.imageSource === 'openai') || p.scenes.some((s) => s.voice === 'openai' || s.voice === 'elevenlabs');
+  const usedAI = p.scenes.some((s) => s.imageSource === 'openai') || p.scenes.some((s) => ['openai', 'elevenlabs', 'voicestudio'].includes(s.voice));
   const res = await yt.upload(p.render.video, {
     title: p.youtube.title || p.title,
     description: buildDescription(p),
@@ -372,6 +374,7 @@ function registerIpc() {
     return r.canceled ? null : r.filePaths[0];
   });
   handle('voices:list', () => tts.listSystemVoices());
+  handle('voicestudio:voices', () => tts.listVoiceStudioVoices({ url: settings.get('voicestudioUrl'), apiKey: settings.secret('voicestudioKey') }));
   handle('claude:test', () => script.testClaudeKey(keys().anthropic));
 
   handle('bible:list', () => bibles.list());

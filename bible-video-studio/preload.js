@@ -2,7 +2,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 const CHANNELS = [
-  'app:info', 'settings:get', 'settings:set', 'settings:pickFile', 'voices:list', 'claude:test',
+  'app:info', 'settings:get', 'settings:set', 'settings:pickFile', 'voices:list', 'voicestudio:voices', 'claude:test',
   'bible:list', 'bible:import', 'bible:remove', 'bible:passage',
   'project:list', 'project:create', 'project:get', 'project:save', 'project:delete', 'project:makeShort', 'project:openFolder',
   'file:show', 'file:url',

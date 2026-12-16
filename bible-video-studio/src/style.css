@@ -135,3 +135,4 @@ table.roles textarea { min-height: 60px; font-size: 12.5px; }
 .ref img { width: 72px; height: 72px; object-fit: cover; border-radius: 6px; border: 1px solid var(--line); display: block; }
 .ref button { position: absolute; top: 2px; right: 2px; padding: 1px 6px; background: rgba(0,0,0,.6); }
 select.small { padding: 5px 8px; font-size: 12.5px; }
+.card h3 { font-size: 14px; margin: 16px 0 6px; }

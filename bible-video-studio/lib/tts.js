@@ -1,4 +1,4 @@
-// Озвучка: OpenAI, ElevenLabs, системний голос (macOS/Windows/Linux), Piper, або без голосу.
+// Озвучка: OpenAI, ElevenLabs, VoiceStudio (локально), системний голос (macOS/Windows/Linux), Piper, або без голосу.
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
@@ -51,6 +51,88 @@ async function elevenTTS(text, outFile, { apiKey, voiceId }) {
   fs.writeFileSync(outFile, Buffer.from(await res.arrayBuffer()));
 }
 
+// ---------- VoiceStudio (github.com/debpalash/VoiceStudio) ----------
+// Локальний застосунок на комп’ютері користувача; має API, сумісний з ElevenLabs,
+// за адресою http://127.0.0.1:3900/elevenlabs. Ключ потрібен лише для віддаленого сервера.
+
+function vsBase(url) {
+  let u = String(url || 'http://127.0.0.1:3900').trim().replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(u)) u = 'http://' + u;
+  if (!/\/elevenlabs$/i.test(u)) u += '/elevenlabs';
+  return u;
+}
+
+function vsHeaders(apiKey, json) {
+  const h = {};
+  if (json) h['Content-Type'] = 'application/json';
+  if (apiKey) h['xi-api-key'] = apiKey;
+  return h;
+}
+
+async function vsFetch(url, init) {
+  try {
+    return await fetch(url, init);
+  } catch (e) {
+    throw new Error('VoiceStudio не відповідає за адресою ' + url.replace(/\/elevenlabs.*$/, '') + '. Запустіть застосунок VoiceStudio на цьому комп’ютері (або перевірте адресу в налаштуваннях).');
+  }
+}
+
+/** VoiceStudio приймає до 4096 символів за запит — довший текст ділимо за реченнями. */
+function vsChunks(text, max = 3500) {
+  if (text.length <= max) return [text];
+  const parts = text.match(/[^.!?…]+[.!?…]+[»"”)]*\s*|[^.!?…]+$/g) || [text];
+  const out = [];
+  let cur = '';
+  for (const p of parts) {
+    if (cur && (cur + p).length > max) { out.push(cur.trim()); cur = ''; }
+    if (p.length > max) { for (let i = 0; i < p.length; i += max) out.push(p.slice(i, i + max)); } else cur += p;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+async function voicestudioTTS(text, outFile, { url, apiKey, voiceId, language, rate }) {
+  const base = vsBase(url);
+  const chunks = vsChunks(text);
+  const files = [];
+  try {
+    for (let i = 0; i < chunks.length; i++) {
+      const body = { text: chunks[i], model_id: 'eleven_multilingual_v2' };
+      if (language) body.language_code = language;
+      if (rate && Number(rate) !== 1) body.voice_settings = { speed: Number(rate) };
+      const res = await vsFetch(`${base}/v1/text-to-speech/${encodeURIComponent(voiceId || 'default')}?output_format=wav_44100`, {
+        method: 'POST', headers: vsHeaders(apiKey, true), body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        const err = await httpError(res, 'VoiceStudio');
+        if (res.status === 404) err.message += ' — такого голосу немає у VoiceStudio; оберіть голос у налаштуваннях заново.';
+        throw err;
+      }
+      const f = chunks.length === 1 ? outFile : `${outFile}.${i}.wav`;
+      fs.writeFileSync(f, Buffer.from(await res.arrayBuffer()));
+      files.push(f);
+    }
+    if (chunks.length > 1) {
+      const list = outFile + '.txt';
+      fs.writeFileSync(list, files.map((f) => `file '${f.replace(/'/g, "'\\''")}'`).join('\n'));
+      try { await ff.run(['-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', outFile]); } finally { fs.rmSync(list, { force: true }); }
+    }
+  } finally {
+    if (chunks.length > 1) files.forEach((f) => fs.rmSync(f, { force: true }));
+  }
+}
+
+/** Голоси з VoiceStudio: «default» (голос активного рушія) і ваші клоновані голоси. */
+async function listVoiceStudioVoices({ url, apiKey }) {
+  const base = vsBase(url);
+  const res = await vsFetch(`${base}/v1/voices`, { headers: vsHeaders(apiKey) });
+  if (!res.ok) throw await httpError(res, 'VoiceStudio');
+  const j = await res.json();
+  const list = (j.voices || []).map((v) => ({ id: v.voice_id, name: v.name || v.voice_id, category: v.category || '' }));
+  if (!list.some((v) => v.id === 'default')) list.unshift({ id: 'default', name: 'Голос рушія за замовчуванням', category: 'default' });
+  return list;
+}
+
 async function systemTTS(text, outFile, { voice, rate }) {
   const txt = outFile + '.txt';
   fs.writeFileSync(txt, text, 'utf8');
@@ -96,7 +178,7 @@ async function silence(text, outFile) {
 }
 
 /**
- * Озвучити текст. provider: openai | elevenlabs | system | piper | none.
+ * Озвучити текст. provider: openai | elevenlabs | voicestudio | system | piper | none.
  * Повертає шлях до створеного файлу.
  */
 async function synthesize(provider, text, outBase, opts) {
@@ -105,6 +187,7 @@ async function synthesize(provider, text, outBase, opts) {
   fs.mkdirSync(path.dirname(out), { recursive: true });
   if (provider === 'openai') await openaiTTS(text, out, opts);
   else if (provider === 'elevenlabs') await elevenTTS(text, out, opts);
+  else if (provider === 'voicestudio') await voicestudioTTS(text, out, opts);
   else if (provider === 'system') await systemTTS(text, out, opts);
   else if (provider === 'piper') await piperTTS(text, out, opts);
   else await silence(text, out);
@@ -136,4 +219,4 @@ async function listSystemVoices() {
   }
 }
 
-module.exports = { synthesize, listSystemVoices };
+module.exports = { synthesize, listSystemVoices, listVoiceStudioVoices, vsBase, vsChunks };

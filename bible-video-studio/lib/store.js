@@ -3,12 +3,12 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const SECRET_KEYS = ['anthropicKey', 'openaiKey', 'elevenlabsKey', 'pexelsKey', 'youtubeClientSecret', 'youtubeTokens'];
+const SECRET_KEYS = ['anthropicKey', 'openaiKey', 'elevenlabsKey', 'voicestudioKey', 'pexelsKey', 'youtubeClientSecret', 'youtubeTokens'];
 
 const DEFAULTS = {
   language: 'uk',
   scriptProvider: 'auto', // auto | claude | bible
-  ttsProvider: 'auto', // auto | openai | elevenlabs | system | piper | none
+  ttsProvider: 'auto', // auto | openai | elevenlabs | voicestudio | system | piper | none
   imageProvider: 'auto', // auto | openai | pexels | none
   // Голоси за ролями: оповідач, ведучий, Бог (порожнє = як в оповідача)
   openaiVoice: 'sage',
@@ -20,6 +20,11 @@ const DEFAULTS = {
   elevenVoiceId: '',
   elevenVoiceHost: '',
   elevenVoiceGod: '',
+  // VoiceStudio — локальний застосунок (github.com/debpalash/VoiceStudio), API як в ElevenLabs.
+  voicestudioUrl: 'http://127.0.0.1:3900',
+  vsVoice: '',
+  vsVoiceHost: '',
+  vsVoiceGod: '',
   systemVoice: '',
   systemVoiceHost: '',
   systemVoiceGod: '',

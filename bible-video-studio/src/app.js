@@ -2,7 +2,7 @@
 (function () {
   const api = window.api;
   const S = {
-    page: 'home', tab: 'story', settings: null, projects: [], current: null, bibles: [], voices: null,
+    page: 'home', tab: 'story', settings: null, projects: [], current: null, bibles: [], voices: null, vsVoices: null,
     running: new Set(), progress: {}, busyScenes: new Set(), channel: undefined,
   };
   const $main = document.getElementById('main');
@@ -42,9 +42,9 @@
   function debounce(fn, ms) { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; }
   const LABELS = {
     claude: 'Claude', bible: 'текст Біблії', openai: 'OpenAI', elevenlabs: 'ElevenLabs', system: 'системний голос',
-    piper: 'Piper', none: 'без', pexels: 'Pexels (фото)',
+    voicestudio: 'VoiceStudio (локально)', piper: 'Piper', none: 'без', pexels: 'Pexels (фото)',
   };
-  const FREE = ['bible', 'system', 'piper', 'none', 'pexels'];
+  const FREE = ['bible', 'system', 'voicestudio', 'piper', 'none', 'pexels'];
 
   // ---------- навігація ----------
   document.querySelectorAll('.nav').forEach((b) => b.addEventListener('click', () => go(b.dataset.page)));
@@ -524,6 +524,8 @@
     };
     const pr = st.providers;
     const voices = S.voices;
+    const vsVoices = S.vsVoices;
+    const loadVs = async () => { S.vsVoices = await call('voicestudio:voices'); draw(); toast(`VoiceStudio підключено ✓ Голосів: ${S.vsVoices.length}`); };
     return h('div', {},
       h('h1', { text: 'Налаштування' }),
       h('p', { class: 'sub', text: 'Режим «Авто»: якщо є ключ AI-сервісу — використовується він, інакше безкоштовний варіант. Ключі зберігаються зашифровано на цьому комп’ютері.' }),
@@ -531,7 +533,7 @@
       h('h2', { text: 'Що чим генерувати' }),
       h('div', { class: 'card' }, h('div', { class: 'grid2' },
         h('label', { class: 'f' }, `Сценарій (зараз: ${LABELS[pr.script]})`, sel('scriptProvider', [['auto', 'Авто'], ['claude', 'Claude (AI-переказ)'], ['bible', 'Текст Біблії (безкоштовно)']])),
-        h('label', { class: 'f' }, `Голос (зараз: ${LABELS[pr.tts]})`, sel('ttsProvider', [['auto', 'Авто'], ['openai', 'OpenAI TTS'], ['elevenlabs', 'ElevenLabs'], ['system', 'Системний голос (безкоштовно)'], ['piper', 'Piper (безкоштовно, офлайн)'], ['none', 'Без голосу (лише субтитри й музика)']])),
+        h('label', { class: 'f' }, `Голос (зараз: ${LABELS[pr.tts]})`, sel('ttsProvider', [['auto', 'Авто'], ['openai', 'OpenAI TTS'], ['elevenlabs', 'ElevenLabs'], ['voicestudio', 'VoiceStudio (безкоштовно, локально, клон голосу)'], ['system', 'Системний голос (безкоштовно)'], ['piper', 'Piper (безкоштовно, офлайн)'], ['none', 'Без голосу (лише субтитри й музика)']])),
         h('label', { class: 'f' }, `Картинки (зараз: ${LABELS[pr.images]})`, sel('imageProvider', [['auto', 'Авто'], ['openai', 'OpenAI Images (AI-ілюстрації)'], ['pexels', 'Pexels (безкоштовні фото)'], ['none', 'Лише власні / фон']])),
         h('label', { class: 'f' }, 'Мова озвучки й тексту', sel('language', [['uk', 'Українська'], ['cs', 'Čeština'], ['en', 'English'], ['ru', 'Русский']])))),
 
@@ -552,6 +554,12 @@
           h('tr', {}, h('td', { text: 'OpenAI: голос' }), ...['', 'Host', 'God'].map((sf) => h('td', {}, sel('openaiVoice' + sf, (sf ? [['', 'як оповідач']] : []).concat(['sage', 'onyx', 'ash', 'ballad', 'verse', 'coral', 'alloy', 'echo', 'fable', 'nova', 'shimmer'].map((v) => [v, v])))))),
           h('tr', {}, h('td', { text: 'OpenAI: як говорити' }), ...['', 'Host', 'God'].map((sf) => h('td', {}, h('textarea', { rows: 3, value: st['ttsInstructions' + sf] || '', onchange: (e) => set({ ['ttsInstructions' + sf]: e.target.value }) })))),
           h('tr', {}, h('td', { text: 'ElevenLabs Voice ID' }), ...['', 'Host', 'God'].map((sf) => h('td', {}, txt('elevenVoice' + (sf || 'Id'), sf ? 'як оповідач' : 'напр. pNInz6obpgDQGcFmaJgB')))),
+          h('tr', {}, h('td', { text: 'VoiceStudio: голос' }), ...['', 'Host', 'God'].map((sf) => h('td', {}, vsVoices
+            ? h('select', { onchange: (e) => set({ ['vsVoice' + sf]: e.target.value }) },
+              h('option', { value: '', text: sf ? 'як оповідач' : '— не обрано —' }),
+              (st['vsVoice' + sf] && !vsVoices.some((v) => v.id === st['vsVoice' + sf]) ? [{ id: st['vsVoice' + sf], name: st['vsVoice' + sf] + ' (не знайдено)' }] : []).concat(vsVoices)
+                .map((v) => h('option', { value: v.id, text: v.name, selected: st['vsVoice' + sf] === v.id })))
+            : h('div', { class: 'keyrow' }, txt('vsVoice' + sf, sf ? 'як оповідач' : 'voice_id'), sf ? null : h('button', { class: 'btn small', onclick: loadVs, text: 'Голоси' }))))),
           h('tr', {}, h('td', { text: 'Системний голос' }), ...['', 'Host', 'God'].map((sf) => h('td', {}, voices
             ? h('select', { onchange: (e) => set({ ['systemVoice' + sf]: e.target.value }) }, h('option', { value: '', text: sf ? 'як оповідач' : 'за замовчуванням' }),
               voices.map((v) => h('option', { value: v.id, text: `${v.name} (${v.lang})`, selected: st['systemVoice' + sf] === v.id })))
@@ -563,6 +571,12 @@
             chk('godEcho', 'Голос Бога: нижчий тон і глибоке відлуння'),
             h('label', { class: 'f' }, 'Швидкість мовлення (системний голос)', txt('speechRate', '1', 'number'))),
           h('label', { class: 'f' }, 'Piper: програма', h('div', { class: 'keyrow' }, txt('piperPath', 'шлях до piper'), h('button', { class: 'btn small', onclick: async () => { const f = await call('settings:pickFile', 'piper'); if (f) set({ piperPath: f }); }, text: '…' })))),
+        h('h3', { text: 'VoiceStudio — безкоштовний локальний клон голосу' }),
+        h('p', { class: 'hint', style: 'margin-top:0' }, 'VoiceStudio — окремий безкоштовний застосунок (аналог ElevenLabs, працює на вашому комп’ютері, сотні мов, зокрема українська). Встановіть його, у ньому додайте голос (запис 10–30 с чистого мовлення) для оповідача, ведучого й Бога, залиште VoiceStudio відкритим і натисніть «Підключити». ',
+          h('a', { href: '#', onclick: (e) => { e.preventDefault(); call('open:external', 'https://github.com/debpalash/VoiceStudio/releases/latest'); }, text: 'Завантажити VoiceStudio' })),
+        h('div', { class: 'grid2' },
+          h('label', { class: 'f' }, 'Адреса VoiceStudio', h('div', { class: 'keyrow' }, txt('voicestudioUrl', 'http://127.0.0.1:3900'), h('button', { class: 'btn small', onclick: loadVs, text: 'Підключити' }))),
+          secret('voicestudioKey', 'API-ключ (лише якщо VoiceStudio на іншому комп’ютері)', 'необов’язково')),
         h('p', { class: 'hint', text: 'Безкоштовні голоси: на macOS є український голос «Lesya» (Системні параметри → Доступність → Озвучений вміст → Керування голосами). На Windows український голос додається через Параметри → Час і мова → Мовлення. Piper — безкоштовний офлайн-синтезатор з українськими моделями (github.com/rhasspy/piper).' })),
 
       h('h2', { text: 'Стиль каналу (паспорт стилю)' }),
