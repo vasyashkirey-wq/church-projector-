@@ -266,7 +266,56 @@ async function imageScene(id, sceneId, signal) {
   return p;
 }
 
+/** Тривалість озвученої сцени (для вибору достатньо довгого кліпу). */
+function sceneSeconds(s) {
+  const segs = s.segments || [];
+  return segs.length ? segs[segs.length - 1].end : Math.max(4, (s.narration || '').length / 14);
+}
+
+async function pexelsVideoScene(id, sceneId, signal) {
+  const k = keys();
+  if (!k.pexels) throw new Error('Для кліпів з Pexels додайте безкоштовний ключ Pexels у налаштуваннях.');
+  const p0 = projects.get(id);
+  const s0 = p0.scenes.find((s) => s.id === sceneId);
+  if (!s0) throw new Error('Сцену не знайдено.');
+  const query = (s0.imageQuery || '').trim() || (s0.imagePrompt || '').split(/[.,\n]/)[0].slice(0, 80);
+  if (!query) throw new Error('Вкажіть ключові слова для пошуку (поле під описом картинки), англійською найкраще.');
+  const pick = (s0.videoPick || 0) + (s0.video && s0.videoSource === 'pexels' ? 1 : 0);
+  const dir = path.join(projectDir(id), 'video');
+  fs.mkdirSync(dir, { recursive: true });
+  const out = path.join(dir, `${sceneId}-${Date.now().toString(36)}.mp4`);
+  const r = await images.pexelsVideo(query, out, { apiKey: k.pexels, portrait: p0.format === 'short', pick, minDuration: sceneSeconds(s0), apiBase: process.env.BVS_PEXELS_API || undefined });
+  if (signal && signal.aborted) { fs.rmSync(out, { force: true }); throw new Error('Скасовано'); }
+  const p = projects.get(id);
+  const s = p.scenes.find((x) => x.id === sceneId);
+  if (!s) { fs.rmSync(out, { force: true }); return p; }
+  removeAsset(id, s.video);
+  Object.assign(s, { video: out, videoSource: 'pexels', videoCredit: r.credit, videoPick: pick });
+  projects.save(p);
+  return p;
+}
+
 async function stepImages(id, signal, onlyMissing = true) {
+  const pr = providers().images;
+  if (pr === 'pexels' && settings.get('pexelsVideos')) {
+    const p = projects.get(id);
+    const todo = p.scenes.filter((s) => !onlyMissing || ((!s.video || !fs.existsSync(s.video)) && !(s.image && s.imageSource === 'own' && fs.existsSync(s.image))));
+    if (!todo.length) return p;
+    let done = 0;
+    progress(id, 'images', 1, `Кліпи Pexels 0 з ${todo.length}…`);
+    await pool(todo, 2, async (s) => {
+      if (signal.aborted) throw new Error('Скасовано');
+      try {
+        await pexelsVideoScene(id, s.id, signal);
+      } catch (e) {
+        if (/Скасовано/.test(e.message)) throw e;
+        await imageScene(id, s.id, signal); // немає відео — беремо фото
+      }
+      done++;
+      progress(id, 'images', (100 * done) / todo.length, `Кліпи Pexels ${done} з ${todo.length}…`);
+    });
+    return projects.get(id);
+  }
   if (providers().images === 'none') return projects.get(id);
   const p = projects.get(id);
   const todo = p.scenes.filter((s) => !onlyMissing || ((!s.image || !fs.existsSync(s.image)) && !(s.video && fs.existsSync(s.video))));
@@ -307,7 +356,7 @@ function youtubeClient() {
 
 function buildDescription(p) {
   const parts = [p.youtube.description || ''];
-  const credits = [...new Set(p.scenes.map((s) => s.imageCredit).filter(Boolean))];
+  const credits = [...new Set(p.scenes.flatMap((s) => [s.video ? s.videoCredit : '', s.video ? '' : s.imageCredit]).filter(Boolean))];
   if (credits.length) parts.push(credits.join('\n'));
   if (p.bibleId) {
     const b = bibles.list().find((x) => x.id === p.bibleId);
@@ -395,7 +444,7 @@ function registerIpc() {
     const keep = Object.fromEntries(cur.scenes.map((s) => [s.id, s]));
     p.scenes = (p.scenes || []).map((s) => {
       const k = keep[s.id] || {};
-      return { ...s, id: s.id || newSceneId(), image: k.image || null, video: k.video || null, audio: k.audio || null, audioText: k.audioText || null, segments: k.segments || null, imageSource: k.imageSource, imageCredit: k.imageCredit, imagePick: k.imagePick, voice: k.voice };
+      return { ...s, id: s.id || newSceneId(), image: k.image || null, video: k.video || null, audio: k.audio || null, audioText: k.audioText || null, segments: k.segments || null, imageSource: k.imageSource, imageCredit: k.imageCredit, imagePick: k.imagePick, voice: k.voice, videoSource: k.videoSource, videoCredit: k.videoCredit, videoPick: k.videoPick };
     });
     for (const s of cur.scenes) if (!p.scenes.find((x) => x.id === s.id)) { removeAsset(p.id, s.image); removeAsset(p.id, s.audio); removeAsset(p.id, s.video); }
     p.render = cur.render; p.upload = cur.upload;
@@ -437,6 +486,7 @@ function registerIpc() {
     return projects.save(p);
   });
   handle('scene:image', (id, sceneId) => imageScene(id, sceneId));
+  handle('scene:pexelsVideo', (id, sceneId) => pexelsVideoScene(id, sceneId));
   handle('scene:pickVideo', async (id, sceneId) => {
     const r = await dialog.showOpenDialog(win, { properties: ['openFile'], filters: [{ name: 'Відео', extensions: ['mp4', 'mov', 'webm', 'm4v', 'mkv'] }] });
     if (r.canceled) return projects.get(id);
@@ -448,13 +498,13 @@ function registerIpc() {
     const s = p.scenes.find((x) => x.id === sceneId);
     if (!s) { fs.rmSync(dest, { force: true }); return p; }
     removeAsset(id, s.video);
-    s.video = dest;
+    Object.assign(s, { video: dest, videoSource: 'own', videoCredit: '' });
     return projects.save(p);
   });
   handle('scene:clearVideo', (id, sceneId) => {
     const p = projects.get(id);
     const s = p.scenes.find((x) => x.id === sceneId);
-    if (s) { removeAsset(id, s.video); s.video = null; }
+    if (s) { removeAsset(id, s.video); Object.assign(s, { video: null, videoSource: null, videoCredit: '' }); }
     return projects.save(p);
   });
   handle('project:importScript', (id, text) => {

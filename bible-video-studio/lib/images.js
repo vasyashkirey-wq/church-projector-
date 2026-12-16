@@ -1,4 +1,4 @@
-// Ілюстрації: OpenAI Images, Pexels (безкоштовні фото), або власні файли.
+// Ілюстрації: OpenAI Images, Pexels (безкоштовні фото й відеокліпи), або власні файли.
 const fs = require('fs');
 const path = require('path');
 
@@ -67,6 +67,35 @@ async function pexelsImage(query, outFile, { apiKey, portrait, pick = 0 }) {
 }
 
 /**
+ * Безкоштовний відеокліп з Pexels для сцени (як у MoneyPrinterTurbo).
+ * Обирає кліп, не коротший за сцену (якщо такий є), і файл mp4 потрібної якості:
+ * найменший, що не нижчий за 1080 по короткій стороні, інакше найбільший доступний.
+ */
+async function pexelsVideo(query, outFile, { apiKey, portrait, pick = 0, minDuration = 0, apiBase = 'https://api.pexels.com' }) {
+  if (!apiKey) throw new Error('Pexels: додайте безкоштовний ключ у налаштуваннях.');
+  const url = apiBase + '/videos/search?' + new URLSearchParams({
+    query: query || 'nature', orientation: portrait ? 'portrait' : 'landscape', size: 'medium', per_page: '15',
+  });
+  const res = await fetch(url, { headers: { Authorization: apiKey } });
+  if (!res.ok) throw await httpError(res, 'Pexels');
+  const j = await res.json();
+  const all = (j.videos || []).filter((v) => (v.video_files || []).some((f) => /mp4/i.test(f.file_type || '') && f.link));
+  if (!all.length) throw new Error('Pexels: не знайдено відео за запитом «' + query + '». Змініть ключові слова сцени.');
+  const longEnough = all.filter((v) => (v.duration || 0) >= minDuration);
+  const pool = longEnough.length ? longEnough : all.slice().sort((a, b) => (b.duration || 0) - (a.duration || 0));
+  const video = pool[pick % pool.length];
+  const files = video.video_files.filter((f) => /mp4/i.test(f.file_type || '') && f.link && f.width && f.height);
+  const short = (f) => Math.min(f.width, f.height);
+  const okSize = files.filter((f) => short(f) >= 1080).sort((a, b) => short(a) - short(b));
+  const file = okSize[0] || files.sort((a, b) => short(b) - short(a))[0] || video.video_files.find((f) => f.link);
+  const dl = await fetch(file.link);
+  if (!dl.ok) throw await httpError(dl, 'Pexels (завантаження відео)');
+  fs.writeFileSync(outFile, Buffer.from(await dl.arrayBuffer()));
+  const who = (video.user && video.user.name) || 'автор';
+  return { credit: `Відео: ${who} / Pexels`, duration: video.duration || 0 };
+}
+
+/**
  * provider: openai | pexels. Повертає { file, credit? }.
  * pick — номер варіанту для Pexels (щоб «Інша картинка» давала нову).
  */
@@ -85,4 +114,4 @@ async function generate(provider, scene, outBase, opts) {
   throw new Error('Невідоме джерело картинок: ' + provider);
 }
 
-module.exports = { generate, buildPrompt };
+module.exports = { generate, buildPrompt, pexelsVideo };

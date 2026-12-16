@@ -6,7 +6,7 @@ const CHANNELS = [
   'bible:list', 'bible:import', 'bible:remove', 'bible:passage',
   'project:list', 'project:create', 'project:get', 'project:save', 'project:delete', 'project:makeShort', 'project:openFolder',
   'file:show', 'file:url',
-  'scene:new', 'scene:pickImage', 'scene:clearImage', 'scene:image', 'scene:voice', 'scene:pickVideo', 'scene:clearVideo',
+  'scene:new', 'scene:pickImage', 'scene:clearImage', 'scene:image', 'scene:voice', 'scene:pickVideo', 'scene:pexelsVideo', 'scene:clearVideo',
   'project:importScript', 'hosts:addRef', 'hosts:removeRef',
   'job:script', 'job:images', 'job:voice', 'job:render', 'job:thumbnail', 'job:all', 'job:upload', 'job:cancel', 'job:running',
   'youtube:connect', 'youtube:channel', 'youtube:disconnect', 'open:external',

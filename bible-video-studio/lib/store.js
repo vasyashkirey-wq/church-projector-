@@ -41,6 +41,7 @@ const DEFAULTS = {
     { id: 'shepherd', name: 'Пастух-дідусь', traits: 'a kind old shepherd with a long white beard, a striped woolen cloak, a wooden staff and a kind wrinkled face, together with his grey donkey with long ears and an expressive face, carrying a leather bag of scrolls', refs: [] },
   ],
   musicPath: '',
+  pexelsVideos: false, // Pexels: брати відеокліпи замість фото
   musicVolume: 0.25,
   subtitles: true,
   subtitleStyle: '',
