@@ -1,8 +1,6 @@
 // Сценарій відео: або Claude пише переказ, або сцени складаються прямо з тексту Біблії.
-const Anthropic = require('@anthropic-ai/sdk');
 const { linesToText } = require('./speech');
-
-const MODEL = 'claude-opus-5-5';
+const { askJSON, testKey, MODEL } = require('./claude');
 
 const SCRIPT_SCHEMA = {
   type: 'object',
@@ -88,7 +86,6 @@ function targetFor(format, length) {
 
 /** Claude пише сценарій. Повертає { title, scenes:[{narration, imagePrompt, imageQuery}], youtube, thumbnailText }. */
 async function generateWithClaude({ apiKey, topic, reference, bibleText, audience, format, length, language, extra, host, commentary, commentaryName, tone }) {
-  const client = new Anthropic({ apiKey });
   const t = targetFor(format, length);
   const lang = language === 'cs' ? 'Czech' : language === 'en' ? 'English' : language === 'ru' ? 'Russian' : 'Ukrainian';
   const parts = [
@@ -104,33 +101,7 @@ async function generateWithClaude({ apiKey, topic, reference, bibleText, audienc
     extra ? `Additional wishes from the channel author: ${extra}` : '',
   ].filter(Boolean);
 
-  const stream = client.beta.messages.stream({
-    model: MODEL,
-    max_tokens: 32000,
-    betas: ['server-side-fallback-2026-07-01'],
-    fallbacks: 'default',
-    output_config: { effort: 'medium', format: { type: 'json_schema', schema: SCRIPT_SCHEMA } },
-    system: SYSTEM,
-    messages: [{ role: 'user', content: parts.join('\n\n') }],
-  });
-  let msg;
-  try {
-    msg = await stream.finalMessage();
-  } catch (e) {
-    if (e instanceof Anthropic.AuthenticationError) throw new Error('Невірний ключ Claude. Перевірте його в налаштуваннях.');
-    if (e instanceof Anthropic.PermissionDeniedError) throw new Error('Ключ Claude не має доступу до моделі ' + MODEL + '.');
-    if (e instanceof Anthropic.RateLimitError) throw new Error('Claude: забагато запитів або вичерпано ліміт. Спробуйте за хвилину.');
-    if (e instanceof Anthropic.APIConnectionError) throw new Error('Немає з’єднання з Claude. Перевірте інтернет.');
-    if (e instanceof Anthropic.APIError) throw new Error('Claude: ' + e.message);
-    throw e;
-  }
-  if (msg.stop_reason === 'refusal') {
-    throw new Error('Claude відмовився писати цей сценарій' + (msg.stop_details && msg.stop_details.explanation ? ': ' + msg.stop_details.explanation : '.'));
-  }
-  if (msg.stop_reason === 'max_tokens') throw new Error('Сценарій вийшов задовгим і обірвався. Оберіть меншу тривалість.');
-  const text = msg.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
-  let data;
-  try { data = JSON.parse(text); } catch (e) { throw new Error('Claude повернув некоректну відповідь. Спробуйте ще раз.'); }
+  const data = await askJSON({ apiKey, system: SYSTEM, content: parts.join('\n\n'), schema: SCRIPT_SCHEMA, what: 'сценарій' });
   if (!Array.isArray(data.scenes) || !data.scenes.length) throw new Error('Сценарій без сцен. Спробуйте ще раз.');
   return {
     title: data.title,
@@ -151,9 +122,7 @@ async function generateWithClaude({ apiKey, topic, reference, bibleText, audienc
 
 /** Перевірка ключа: дешевий запит без генерації. */
 async function testClaudeKey(apiKey) {
-  const client = new Anthropic({ apiKey });
-  await client.models.retrieve(MODEL);
-  return true;
+  return testKey(apiKey);
 }
 
 /**
