@@ -5,7 +5,7 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "test": "node tools/test-unit.js && node tools/test-voicestudio.js && node tools/test-pexels.js",
+    "test": "node tools/test-unit.js && node tools/test-voicestudio.js && node tools/test-pexels.js && node tools/test-agents.js",
     "test:render": "node tools/test-render.js",
     "build-win": "electron-builder --win",
     "build-mac": "electron-builder --mac",

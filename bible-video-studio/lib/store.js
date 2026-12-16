@@ -3,7 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const SECRET_KEYS = ['anthropicKey', 'openaiKey', 'elevenlabsKey', 'voicestudioKey', 'pexelsKey', 'youtubeClientSecret', 'youtubeTokens'];
+const SECRET_KEYS = ['anthropicKey', 'openaiKey', 'elevenlabsKey', 'voicestudioKey', 'pexelsKey', 'youtubeClientSecret', 'youtubeTokens', 'youtubeApiKey'];
 
 const DEFAULTS = {
   language: 'uk',

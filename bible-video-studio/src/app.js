@@ -57,6 +57,7 @@
     document.querySelectorAll('.nav').forEach((b) => b.classList.toggle('active', b.dataset.page === page));
     draw();
     drawList();
+    if (page === 'trends' && !S.trends) call('trends:state').then((t) => { S.trends = t; if (S.page === 'trends') draw(); }).catch(() => {});
   }
 
   async function newProject(format) {
@@ -196,9 +197,10 @@
       ['story', 'Історія', !!p.scenes.length],
       ['scenes', 'Сцени', p.scenes.length && p.scenes.every((s) => s.audio && s.audioText === s.narration.trim())],
       ['video', 'Відео', !!(p.render && p.render.video)],
+      ['review', 'Оцінка', !!(p.reviews && (p.reviews.script || p.reviews.video))],
       ['youtube', 'YouTube', !!(p.upload && p.upload.url)],
     ];
-    const body = { story: drawStory, scenes: drawScenes, video: drawVideo, youtube: drawYoutube }[S.tab](p, running);
+    const body = { story: drawStory, scenes: drawScenes, video: drawVideo, review: drawReview, youtube: drawYoutube }[S.tab](p, running);
     return h('div', {},
       h('div', { class: 'phead' },
         h('div', { class: 'grow' },
@@ -465,6 +467,137 @@
         : h('div', { class: 'card' }, h('p', { text: 'Відео ще не зібране.' }),
           h('p', { class: 'hint', text: 'Сцени без озвучки буде озвучено автоматично. Рендер займає приблизно стільки ж часу, скільки триває відео.' })));
   }
+  // ----- Оцінка агентами -----
+  function scoreBars(scores) {
+    return h('div', { class: 'scores' }, (scores || []).map((x) => h('div', { class: 'score' },
+      h('div', { class: 'sname', text: x.criterion }),
+      h('div', { class: 'sbar' }, h('div', { style: `width:${Math.max(0, Math.min(10, x.score)) * 10}%`, class: x.score >= 8 ? 'good' : x.score >= 5 ? 'mid' : 'bad' })),
+      h('div', { class: 'snum', text: String(x.score) }),
+      h('div', { class: 'hint scomm', text: x.comment }))));
+  }
+  function reviewHead(r, title) {
+    return h('div', { class: 'rhead' }, h('div', { class: 'big' + (r.overall >= 8 ? ' good' : r.overall >= 5 ? ' mid' : ' bad'), text: `${r.overall}/10` }),
+      h('div', {}, h('b', { text: title }), h('div', { text: r.verdict }), h('div', { class: 'hint', text: 'Оцінено ' + new Date(r.at).toLocaleString('uk') })));
+  }
+  function drawReview(p, running) {
+    const st = S.settings;
+    const rs = p.reviews && p.reviews.script;
+    const rv = p.reviews && p.reviews.video;
+    const hasVideo = !!(p.render && p.render.video);
+    const noKey = !st.has_anthropicKey;
+    return h('div', {},
+      noKey ? h('div', { class: 'card warn', text: 'Агентам потрібен ключ Claude (Налаштування → Ключі AI-сервісів).' }) : null,
+      h('div', { class: 'row', style: 'margin-bottom:14px' },
+        h('button', { class: 'btn primary', disabled: running || noKey || !p.scenes.length, onclick: async () => { if (await runJob('agent:script')) toast('Сценарій оцінено'); }, text: rs ? '↻ Оцінити сценарій ще раз' : '📝 Оцінити сценарій' }),
+        h('button', { class: 'btn primary', disabled: running || noKey || !hasVideo, title: hasVideo ? '' : 'Спершу змонтуйте відео', onclick: async () => { if (await runJob('agent:video')) toast('Відео оцінено'); }, text: rv ? '↻ Оцінити відео ще раз' : '🎬 Оцінити відео' }),
+        h('span', { class: 'hint', text: 'Агенти на Claude: критик сценарію (хук, вірність Писанню, утримання, упаковка) і режисер, що дивиться кадри готового відео.' })),
+      rs ? h('div', { class: 'card' },
+        reviewHead(rs, 'Сценарій'),
+        scoreBars(rs.scores),
+        rs.strengths.length ? h('div', {}, h('h3', { text: 'Що вже добре' }), h('ul', {}, rs.strengths.map((x) => h('li', { text: x })))) : null,
+        rs.scene_fixes.length ? h('h3', { text: 'Правки по сценах' }) : null,
+        rs.scene_fixes.map((f, i) => {
+          const done = (rs.applied || []).includes(i);
+          const can = (f.new_narration && f.new_narration.trim()) || (f.new_frame && f.new_frame.trim());
+          return h('div', { class: 'fix' + (done ? ' done' : '') },
+            h('div', { class: 'row', style: 'align-items:center;gap:8px' }, h('b', { text: `Сцена ${f.scene}` }), h('span', { text: f.problem }), h('div', { style: 'flex:1' }),
+              can ? h('button', { class: 'btn small' + (done ? ' ghost' : ''), disabled: running || done, onclick: async () => { await flushSave(); mergeProject(await call('agent:applyFix', p.id, i)); draw(); toast(`Сцену ${f.scene} оновлено — переозвучте її`); }, text: done ? '✓ застосовано' : 'Застосувати' }) : null),
+            h('div', { class: 'hint', text: f.suggestion }),
+            f.new_narration ? h('pre', { class: 'newtext', text: f.new_narration }) : null,
+            f.new_frame ? h('div', { class: 'hint', text: 'Новий кадр: ' + f.new_frame }) : null);
+        }),
+        rs.title_ideas.length ? h('div', {}, h('h3', { text: 'Ідеї назви' }), h('ul', {}, rs.title_ideas.map((x) => h('li', {}, x, ' ', h('button', { class: 'btn small ghost', onclick: () => { p.youtube.title = x; saveSoon(); toast('Назву для YouTube змінено'); }, text: 'взяти' }))))) : null,
+        rs.thumbnail_ideas.length ? h('div', {}, h('h3', { text: 'Ідеї обкладинки' }), h('ul', {}, rs.thumbnail_ideas.map((x) => h('li', { text: x })))) : null) : null,
+      rv ? h('div', { class: 'card' },
+        reviewHead(rv, 'Готове відео'),
+        scoreBars(rv.scores),
+        rv.issues.length ? h('h3', { text: 'Що виправити' }) : null,
+        h('ul', {}, rv.issues.map((x) => h('li', {}, h('b', { text: (x.scene ? `Сцена ${x.scene}` : x.frame === 0 ? 'Обкладинка' : `Кадр ${x.frame}`) + ': ' }), x.problem, h('div', { class: 'hint', text: '→ ' + x.fix })))),
+        h('h3', { text: 'Стиль каналу' }),
+        h('div', { text: rv.style.reason }),
+        rv.style.change_recommended && rv.style.new_style_prompt ? h('div', {},
+          h('pre', { class: 'newtext', text: rv.style.new_style_prompt }),
+          h('button', { class: 'btn small', onclick: () => applyStyle({ prompt: rv.style.new_style_prompt }), text: 'Зробити це стилем каналу' })) : null) : null,
+      !rs && !rv ? h('div', { class: 'card hint', text: 'Тут з’являться оцінки. Сценарій можна оцінити ще до картинок і озвучки — так дешевше виправляти.' }) : null);
+  }
+  async function applyStyle(x) {
+    if (!confirm('Замінити стиль каналу (паспорт стилю в налаштуваннях)? Нові картинки генеруватимуться в новому стилі.')) return;
+    S.settings = await call('style:apply', x);
+    drawEngines();
+    toast('Стиль каналу оновлено');
+  }
+
+  // ----- Аналітика YouTube -----
+  function drawTrends() {
+    const st = S.settings;
+    const T = S.trends || {};
+    const q = T.query || { query: 'біблійні історії', days: 90, language: 'uk', duration: 'any', max: 30 };
+    const busy = S.trendsBusy;
+    const canYt = st.has_youtubeTokens || st.has_youtubeApiKey;
+    const run = async (ch, arg, okMsg) => {
+      S.trendsBusy = ch; draw();
+      try { S.trends = await call(ch, arg); if (okMsg) toast(okMsg); } catch (e) { /* toast вже показано */ } finally { S.trendsBusy = null; draw(); }
+    };
+    const inp = (k, ph) => h('input', { type: 'text', value: q[k], placeholder: ph, oninput: (e) => { q[k] = e.target.value; T.query = q; S.trends = T; } });
+    const sel = (k, opts) => h('select', { onchange: (e) => { q[k] = e.target.value; T.query = q; S.trends = T; } }, opts.map(([v, t]) => h('option', { value: v, text: t, selected: String(q[k]) === String(v) })));
+    const vrow = (v, i, mine) => h('tr', {},
+      h('td', { text: String(i + 1) }),
+      h('td', {}, v.thumbnail ? h('img', { src: v.thumbnail, class: 'vthumb', loading: 'lazy' }) : null),
+      h('td', {}, h('a', { href: '#', onclick: (e) => { e.preventDefault(); call('open:external', v.url); }, text: v.title }), h('div', { class: 'hint', text: `${v.channel} · ${fmtDur(v.durationSec)} · ${v.ageDays} дн. тому` })),
+      h('td', { class: 'num', text: v.views.toLocaleString('uk') }),
+      h('td', { class: 'num', text: v.viewsPerDay.toLocaleString('uk') }),
+      h('td', { class: 'num', text: mine ? '' : v.subs.toLocaleString('uk') }),
+      h('td', { class: 'num' }, h('b', { class: (mine ? v.vsMedian : v.outlier) >= 3 ? 'hot' : '', text: 'x' + (mine ? v.vsMedian : v.outlier) })),
+      h('td', { class: 'num', text: v.engagement + '%' }));
+    const table = (list, mine) => h('table', { class: 'vids' },
+      h('tr', {}, ['#', '', 'Відео', 'Перегляди', 'За день', mine ? '' : 'Підписники', mine ? 'x медіани' : 'x підписників', 'Лайки+коментарі'].map((t) => h('th', { text: t }))),
+      list.map((v, i) => vrow(v, i, mine)));
+    const R = T.report;
+    return h('div', {},
+      h('h1', { text: 'Аналітика YouTube' }),
+      h('p', { class: 'sub', text: 'Знаходить відео, що «залітають» у ніші (переглядів у рази більше, ніж підписників у каналу), порівнює з вашим каналом, а агент Claude пояснює чому і що змінити — аж до стилю анімації.' }),
+      !canYt ? h('div', { class: 'card warn' }, 'Підключіть канал YouTube або додайте API-ключ YouTube у ', h('a', { href: '#', onclick: (e) => { e.preventDefault(); go('settings'); }, text: 'налаштуваннях' }), '.') : null,
+      h('div', { class: 'card' }, h('div', { class: 'row' },
+        h('label', { class: 'f', style: 'flex:2' }, 'Що шукати', inp('query', 'біблійні історії, Давид і Голіаф, bible stories animation…')),
+        h('label', { class: 'f' }, 'За період', sel('days', [[30, '30 днів'], [90, '3 місяці'], [365, 'рік'], [1825, '5 років']])),
+        h('label', { class: 'f' }, 'Тривалість', sel('duration', [['any', 'будь-яка'], ['short', 'Shorts / до 4 хв'], ['medium', '4–20 хв'], ['long', 'понад 20 хв']])),
+        h('label', { class: 'f' }, 'Мова', sel('language', [['uk', 'українська'], ['ru', 'російська'], ['en', 'англійська'], ['cs', 'чеська']]))),
+        h('div', { class: 'row', style: 'margin-top:10px' },
+          h('button', { class: 'btn primary', disabled: !!busy || !canYt, onclick: () => run('trends:search', { ...q, days: +q.days }), text: busy === 'trends:search' ? '⏳ Шукаю…' : '🔎 Знайти відео' }),
+          h('button', { class: 'btn', disabled: !!busy || !st.has_youtubeTokens, title: st.has_youtubeTokens ? '' : 'Потрібен підключений канал', onclick: () => run('trends:mine', null), text: busy === 'trends:mine' ? '⏳…' : '📺 Мій канал' }),
+          h('button', { class: 'btn primary', disabled: !!busy || !st.has_anthropicKey || !(T.videos && T.videos.length), onclick: () => run('trends:analyze', null, 'Аналіз готовий'), text: busy === 'trends:analyze' ? '⏳ Агент аналізує…' : '🤖 Аналіз агентом' }),
+          h('span', { class: 'hint', text: 'Один пошук ≈ 100 з 10 000 безкоштовних денних одиниць YouTube API.' }))),
+      R ? h('div', { class: 'card report' },
+        h('h2', { text: 'Що працює зараз' }), h('p', { text: R.summary }),
+        h('h3', { text: 'Закономірності' }), h('ul', {}, R.patterns.map((x) => h('li', {}, h('b', { text: x.pattern }), h('div', { class: 'hint', text: x.evidence })))),
+        h('div', { class: 'grid2' },
+          h('div', {}, h('h3', { text: 'Формули назв' }), h('ul', {}, R.title_formulas.map((x) => h('li', { text: x })))),
+          h('div', {}, h('h3', { text: 'Обкладинки' }), h('p', { text: R.thumbnail_style }), h('h3', { text: 'Тривалість' }), h('p', { text: R.ideal_length }))),
+        h('h3', { text: 'Стиль анімації' }), h('p', { text: R.animation_style.recommendation }),
+        R.animation_style.preset !== 'keep' ? h('div', {},
+          R.animation_style.preset === 'custom' ? h('pre', { class: 'newtext', text: R.animation_style.custom_prompt }) : h('p', { class: 'hint', text: 'Рекомендований готовий стиль: ' + ((S.info.imageStyles[R.animation_style.preset] || {}).name || R.animation_style.preset) }),
+          h('button', { class: 'btn small', onclick: () => applyStyle(R.animation_style.preset === 'custom' ? { prompt: R.animation_style.custom_prompt } : { preset: R.animation_style.preset }), text: 'Зробити це стилем каналу' })) : h('p', { class: 'hint', text: 'Агент радить лишити поточний стиль.' }),
+        h('h3', { text: 'Для вашого каналу' }), h('p', { text: R.for_my_channel }),
+        h('h3', { text: 'Ідеї відео' }),
+        h('div', { class: 'ideas' }, R.video_ideas.map((x) => h('div', { class: 'idea' },
+          h('b', { text: x.title }), h('div', { class: 'hint', text: `${x.bible_reference} · ${x.format === 'short' ? 'Shorts' : '16:9'}` }),
+          h('div', { text: 'Хук: ' + x.hook }), h('div', { class: 'hint', text: x.why }),
+          h('button', { class: 'btn small', style: 'margin-top:6px', onclick: () => ideaProject(x), text: '＋ Створити проєкт' })))),
+        h('div', { class: 'hint', text: 'Аналіз від ' + new Date(R.at).toLocaleString('uk') })) : null,
+      T.mine ? h('div', { class: 'card' }, h('h2', { text: `Мій канал: ${T.mine.channel.title}` }),
+        h('p', { class: 'hint', text: `${T.mine.channel.subs.toLocaleString('uk')} підписників · медіана ${Math.round(T.mine.channel.medianViews).toLocaleString('uk')} переглядів · x — у скільки разів відео краще за вашу медіану` }),
+        table(T.mine.videos.slice(0, 20), true)) : null,
+      T.videos && T.videos.length ? h('div', { class: 'card' }, h('h2', { text: `Ніша: «${(T.query || {}).query}» — ${T.videos.length} відео` }),
+        h('p', { class: 'hint', text: 'Відсортовано за «залітанням»: x — переглядів на одного підписника каналу. x3 і більше — відео вийшло далеко за межі своєї аудиторії.' }),
+        table(T.videos, false)) : null);
+  }
+  async function ideaProject(x) {
+    const p = await call('project:create', { format: x.format === 'short' ? 'short' : 'long', length: x.format === 'short' ? 'short' : 'medium', title: x.title, topic: x.title + '. Хук: ' + x.hook, reference: x.bible_reference });
+    await refreshList();
+    await openProject(p.id, 'story');
+    toast('Проєкт створено — перевірте історію і натисніть «Зробити відео»');
+  }
+
   function fmtDur(s) { s = Math.round(s || 0); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); }
 
   // ----- крок 4: YouTube -----
@@ -544,6 +677,7 @@
           st.has_anthropicKey ? h('button', { class: 'btn small', style: 'margin-top:6px', onclick: async () => { await call('claude:test'); toast('Ключ Claude працює ✓'); }, text: 'Перевірити ключ' }) : null),
         secret('openaiKey', 'OpenAI — голос і картинки', 'sk-…', ['Отримати ключ: platform.openai.com', 'https://platform.openai.com/api-keys']),
         secret('elevenlabsKey', 'ElevenLabs — найкращий голос (необов’язково)', 'xi-…', ['elevenlabs.io → API keys', 'https://elevenlabs.io/app/settings/api-keys']),
+        secret('youtubeApiKey', 'YouTube API-ключ — для аналітики без підключення каналу (необов’язково)', 'AIza…', ['Google Cloud → APIs & Services → Credentials', 'https://console.cloud.google.com/apis/credentials']),
         h('div', {}, secret('pexelsKey', 'Pexels — безкоштовні фото й відеокліпи', 'ключ Pexels', ['Безкоштовний ключ: pexels.com/api', 'https://www.pexels.com/api/']),
           h('div', { style: 'margin-top:6px' }, chk('pexelsVideos', 'Брати з Pexels відеокліпи замість фото (рух у кадрі)')))),
       h('p', { class: 'hint', text: 'Орієнтовна вартість 5-хвилинного відео з AI: сценарій ~$0.05–0.15, голос OpenAI ~$0.05, 8–10 картинок ~$0.35–0.5.' })),
@@ -679,6 +813,7 @@
     const scroll = $main.scrollTop;
     let view;
     if (S.page === 'settings') view = drawSettings();
+    else if (S.page === 'trends') view = drawTrends();
     else if (S.page === 'project' && S.current) view = drawProject();
     else view = drawHome();
     $main.replaceChildren(view);

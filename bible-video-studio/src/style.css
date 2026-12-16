@@ -136,3 +136,30 @@ table.roles textarea { min-height: 60px; font-size: 12.5px; }
 .ref button { position: absolute; top: 2px; right: 2px; padding: 1px 6px; background: rgba(0,0,0,.6); }
 select.small { padding: 5px 8px; font-size: 12.5px; }
 .card h3 { font-size: 14px; margin: 16px 0 6px; }
+/* Оцінка агентами */
+.rhead { display: flex; gap: 16px; align-items: center; margin-bottom: 12px; }
+.rhead .big { font-size: 28px; font-weight: 800; min-width: 74px; text-align: center; padding: 8px; border-radius: 10px; background: var(--panel2); }
+.good { color: #7fd17f; } .mid { color: var(--gold2); } .bad { color: var(--red); }
+.scores { display: grid; grid-template-columns: 260px 1fr 28px; gap: 4px 10px; align-items: center; margin: 8px 0 4px; }
+.score { display: contents; }
+.sname { font-size: 13px; }
+.sbar { height: 8px; background: var(--panel2); border-radius: 99px; overflow: hidden; }
+.sbar > div { height: 100%; border-radius: 99px; }
+.sbar .good { background: #6cbf6c; } .sbar .mid { background: var(--gold); } .sbar .bad { background: var(--red); }
+.snum { font-weight: 700; text-align: right; }
+.scomm { grid-column: 1 / -1; margin: -2px 0 6px; }
+.fix { border-top: 1px solid var(--line); padding: 10px 0; }
+.fix.done { opacity: .55; }
+pre.newtext { white-space: pre-wrap; font: inherit; font-size: 13px; background: #0f0c09; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin: 6px 0; }
+.card.warn { border-color: var(--gold); color: var(--gold2); }
+/* Аналітика */
+table.vids { width: 100%; border-collapse: collapse; font-size: 13px; }
+table.vids th { text-align: left; color: var(--gold2); font-weight: 600; padding: 6px; border-bottom: 1px solid var(--line); }
+table.vids td { padding: 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+table.vids td.num { text-align: right; white-space: nowrap; }
+table.vids a { color: var(--text); text-decoration: none; }
+table.vids a:hover { color: var(--gold2); }
+img.vthumb { width: 120px; border-radius: 6px; display: block; }
+b.hot { color: #ff9b5c; }
+.ideas { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
+.idea { background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; }

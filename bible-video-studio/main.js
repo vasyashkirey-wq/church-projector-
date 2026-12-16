@@ -10,11 +10,14 @@ const script = require('./lib/script');
 const tts = require('./lib/tts');
 const images = require('./lib/images');
 const render = require('./lib/render');
+const ff = require('./lib/ffmpeg');
 const youtube = require('./lib/youtube');
 const { imageDataUrl } = require('./lib/dataurl');
 const speech = require('./lib/speech');
 const voice = require('./lib/voice');
 const { IMAGE_STYLES, TONES } = require('./lib/styles');
+const agents = require('./lib/agents');
+const analytics = require('./lib/analytics');
 
 let win;
 let gfxWin;
@@ -354,6 +357,74 @@ function youtubeClient() {
   });
 }
 
+// ---------- Агенти-оцінювачі й аналітика ----------
+
+function channelStyle(p) {
+  return (p && (IMAGE_STYLES[p.imageStyle] || {}).prompt) || settings.get('imageStyle') || '';
+}
+
+function saveReview(id, kind, res) {
+  const p = projects.get(id);
+  p.reviews = { ...(p.reviews || {}), [kind]: { ...res, at: Date.now(), applied: [] } };
+  return projects.save(p);
+}
+
+async function agentScript(id, signal) {
+  progress(id, 'review', 10, 'Агент читає сценарій…');
+  const p = projects.get(id);
+  const res = await agents.reviewScript({ apiKey: keys().anthropic, project: p, host: hostOf(p), signal });
+  progress(id, 'review', 100, 'Оцінку готово');
+  return saveReview(id, 'script', res);
+}
+
+async function agentVideo(id, signal) {
+  const p = projects.get(id);
+  if (!(p.render && p.render.video && fs.existsSync(p.render.video))) throw new Error('Спершу змонтуйте відео.');
+  progress(id, 'review', 10, 'Беру кадри з відео…');
+  const duration = p.render.duration || await ff.duration(p.render.video);
+  const tmpDir = path.join(projectDir(id), 'cache', 'review');
+  progress(id, 'review', 30, 'Агент дивиться кадри…');
+  const res = await agents.reviewVideo({ apiKey: keys().anthropic, project: p, videoFile: p.render.video, thumbnail: p.render.thumbnail, duration, stylePrompt: channelStyle(p), tmpDir, signal });
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+  progress(id, 'review', 100, 'Оцінку готово');
+  return saveReview(id, 'video', res);
+}
+
+/** Застосувати правку агента до сцени (новий текст і/або кадр). */
+function applyFix(id, i) {
+  const p = projects.get(id);
+  const r = p.reviews && p.reviews.script;
+  const fix = r && r.scene_fixes[i];
+  if (!fix) throw new Error('Правку не знайдено.');
+  const s = p.scenes[fix.scene - 1];
+  if (!s) throw new Error(`Сцени ${fix.scene} вже немає.`);
+  if (fix.new_narration && fix.new_narration.trim()) s.narration = fix.new_narration.trim();
+  if (fix.new_frame && fix.new_frame.trim()) s.frame = fix.new_frame.trim();
+  r.applied = [...new Set([...(r.applied || []), i])];
+  return projects.save(p);
+}
+
+const analyticsDir = () => path.join(app.getPath('userData'), 'analytics');
+function analyticsState() {
+  try { return JSON.parse(fs.readFileSync(path.join(analyticsDir(), 'last.json'), 'utf8')); } catch (e) { return {}; }
+}
+function saveAnalytics(patch) {
+  fs.mkdirSync(analyticsDir(), { recursive: true });
+  const st = { ...analyticsState(), ...patch };
+  fs.writeFileSync(path.join(analyticsDir(), 'last.json'), JSON.stringify(st, null, 1));
+  return st;
+}
+
+async function ytData() {
+  const base = process.env.BVS_YT_API || undefined;
+  if (settings.secret('youtubeTokens')) {
+    try { return new analytics.YouTubeData({ token: await youtubeClient().accessToken(), base }); } catch (e) {
+      if (!settings.secret('youtubeApiKey')) throw e;
+    }
+  }
+  return new analytics.YouTubeData({ apiKey: settings.secret('youtubeApiKey'), base });
+}
+
 function buildDescription(p) {
   const parts = [p.youtube.description || ''];
   const credits = [...new Set(p.scenes.flatMap((s) => [s.video ? s.videoCredit : '', s.video ? '' : s.imageCredit]).filter(Boolean))];
@@ -440,7 +511,8 @@ function registerIpc() {
   handle('project:get', (id) => projects.get(id));
   handle('project:save', (p) => {
     const cur = projects.get(p.id);
-    // Шляхи до файлів змінює лише головний процес
+    // Шляхи до файлів і оцінки агентів змінює лише головний процес
+    p.reviews = cur.reviews;
     const keep = Object.fromEntries(cur.scenes.map((s) => [s.id, s]));
     p.scenes = (p.scenes || []).map((s) => {
       const k = keep[s.id] || {};
@@ -578,6 +650,33 @@ function registerIpc() {
     if (!tokens.refresh_token) throw new Error('Google не видав постійний доступ. Відкличте доступ програми в акаунті Google і спробуйте знову.');
     settings.update({ youtubeTokens: JSON.stringify(tokens) });
     return youtubeClient().channel();
+  });
+  handle('agent:script', (id) => withJob(id, (sig) => agentScript(id, sig)));
+  handle('agent:video', (id) => withJob(id, (sig) => agentVideo(id, sig)));
+  handle('agent:applyFix', (id, i) => applyFix(id, i));
+  handle('trends:state', () => analyticsState());
+  handle('trends:search', async (q) => {
+    const yt = await ytData();
+    const videos = await yt.searchNiche(q);
+    return saveAnalytics({ query: q, videos, searchedAt: Date.now() });
+  });
+  handle('trends:mine', async () => saveAnalytics({ mine: { ...(await (await ytData()).myChannel()), at: Date.now() } }));
+  handle('trends:analyze', async () => {
+    const st = analyticsState();
+    const videos = st.videos || [];
+    const top = videos.slice(0, 8);
+    const thumbs = await Promise.all(top.map(async (v, i) => ({ n: i + 1, img: await analytics.fetchThumb(v.thumbnail) })));
+    const report = await agents.analyzeTrends({
+      apiKey: keys().anthropic, query: (st.query && st.query.query) || '', videos, mine: st.mine, thumbs, stylePrompt: settings.get('imageStyle'),
+      presets: Object.fromEntries(Object.entries(IMAGE_STYLES).map(([k, v]) => [k, v.name])),
+    });
+    return saveAnalytics({ report: { ...report, at: Date.now() } });
+  });
+  handle('style:apply', ({ preset, prompt }) => {
+    const text = (prompt && prompt.trim()) || (IMAGE_STYLES[preset] || {}).prompt;
+    if (!text) throw new Error('Немає опису стилю.');
+    settings.update({ imageStyle: text });
+    return { ...settings.public(), providers: providers() };
   });
   handle('youtube:channel', async () => (settings.secret('youtubeTokens') ? youtubeClient().channel() : null));
   handle('youtube:disconnect', () => { settings.update({ youtubeTokens: '' }); return true; });
